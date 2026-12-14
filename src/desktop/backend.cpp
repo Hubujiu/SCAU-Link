@@ -11,7 +11,6 @@
 #include <array>
 #include <fstream>
 #include <stdexcept>
-#include <roapi.h>
 #include <limits>
 
 namespace scau::desktop {
@@ -26,7 +25,14 @@ std::wstring stamp() {
 }
 } // namespace
 Backend::Backend(HWND window, BackendOptions options)
-    : window_(window), options_(options), executable_(executable_path()) {
+    : Backend([window](Event value) {
+        auto event = std::make_unique<Event>(std::move(value));
+        if (PostMessageW(window, backend_message, 0, reinterpret_cast<LPARAM>(event.get())))
+            event.release();
+    }, std::move(options)) {}
+
+Backend::Backend(EventSink event_sink, BackendOptions options)
+    : event_sink_(std::move(event_sink)), options_(std::move(options)), executable_(executable_path()) {
     io_thread_ = std::thread([this] { work(); });
     try { package_thread_ = std::thread([this] { package_work(); }); }
     catch (...) {
@@ -104,7 +110,7 @@ void Backend::test_portal(std::string id, std::shared_ptr<Credential> value, uns
             bool available = false;
             try {
                 const auto* saved = catalog_.find(id);
-                if (saved && saved->username == value->username && !saved->portal_secret_id.empty()) {
+                if (saved && saved->portal_username == value->username && !saved->portal_secret_id.empty()) {
                     if (options_.demo) {
                         value->password = demo_portal_values_.at(id)->password;
                         available = true;
@@ -234,7 +240,6 @@ void Backend::campus_work(const PackageTask& task) {
     if (!package_quit_) post(std::move(e));
 }
 void Backend::package_work() {
-    const auto apartment = RoInitialize(RO_INIT_MULTITHREADED);
     PackageCooldown cooldown;
     unsigned cooldown_epoch = package_connection_epoch_.load();
     std::map<std::string,std::pair<unsigned,unsigned>> billing_retries;
@@ -280,8 +285,6 @@ void Backend::package_work() {
                         e.package.online_devices = 1;
                     }
                 }
-            } else if (FAILED(apartment)) {
-                e.package.state = PackageState::Unsupported;
             } else if (const auto cached = cooldown.failure(GetTickCount64())) {
                 e.package.state = *cached;
             } else {
@@ -349,13 +352,10 @@ void Backend::package_work() {
         log("package_query_state",int(e.package.state));
         if (!package_quit_) post(std::move(e));
     }
-    if (SUCCEEDED(apartment)) RoUninitialize();
 }
 void Backend::post(Event value) noexcept {
     try {
-        auto *event = new Event(std::move(value));
-        if (!PostMessageW(window_, backend_message, 0, reinterpret_cast<LPARAM>(event)))
-            delete event;
+        event_sink_(std::move(value));
     } catch (...) {
     }
 }
@@ -398,15 +398,71 @@ void Backend::log(std::string_view event, long long value) {
     char time[40]{};
     sprintf_s(time, "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ", s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute,
               s.wSecond, s.wMilliseconds);
-    std::ofstream file(logs_ / L"desktop.jsonl", std::ios::app);
-    file << "{\"time\":\"" << time << "\",\"event\":\"" << event << '"';
-    if (value >= 0)
-        file << ",\"value\":" << value;
-    file << "}\n";
+    if (!desktop_log_.is_open())
+        desktop_log_.open(logs_ / L"desktop.jsonl", std::ios::binary | std::ios::app);
+    if (!desktop_log_) return;
+    desktop_log_ << "{\"time\":\"" << time << "\",\"event\":\"" << event << '"';
+    if (value >= 0) desktop_log_ << ",\"value\":" << value;
+    desktop_log_ << "}\n";
+    desktop_log_.flush();
+}
+LogResult Backend::query_logs_cached(const LogQuery &query) {
+    LogSelection selection(query);
+    if (!std::filesystem::is_directory(logs_))
+        return selection.finish();
+    std::vector<std::filesystem::path> paths;
+    for (const auto &entry : std::filesystem::directory_iterator(logs_))
+        if (entry.is_regular_file() && entry.path().extension() == L".jsonl" &&
+            entry.path().filename().wstring().starts_with(L"session-"))
+            paths.push_back(entry.path());
+    std::sort(paths.rbegin(), paths.rend());
+    if (std::filesystem::is_regular_file(logs_ / L"desktop.jsonl"))
+        paths.push_back(logs_ / L"desktop.jsonl");
+    std::set<std::wstring> active_names;
+    std::string line;
+    LogRecord record;
+    for (const auto &path : paths) {
+        const auto name = path.filename().wstring();
+        active_names.insert(name);
+        std::error_code ec;
+        const auto fsize = std::filesystem::file_size(path, ec);
+        if (ec) continue;
+        auto &cached = log_cache_[name];
+        if (fsize < cached.offset) {
+            cached.offset = 0;
+            cached.records.clear();
+        }
+        if (fsize > cached.offset) {
+            std::ifstream in(path, std::ios::binary);
+            if (in) {
+                in.seekg(static_cast<std::streamoff>(cached.offset), std::ios::beg);
+                std::uint64_t next_offset = cached.offset;
+                while (std::getline(in, line)) {
+                    const auto pos = in.tellg();
+                    if (pos == std::streampos(-1)) {
+                        // Incomplete trailing line or EOF without trailing newline: only advance if EOF had newline
+                        in.clear();
+                        in.seekg(0, std::ios::end);
+                        next_offset = static_cast<std::uint64_t>(in.tellg());
+                    } else {
+                        next_offset = static_cast<std::uint64_t>(pos);
+                    }
+                    if (parse_log_line(line, record))
+                        cached.records.push_back(std::move(record));
+                }
+                cached.offset = next_offset;
+            }
+        }
+        for (const auto &item : cached.records)
+            selection.consider(item);
+    }
+    for (auto it = log_cache_.begin(); it != log_cache_.end();)
+        it = active_names.contains(it->first) ? std::next(it) : log_cache_.erase(it);
+    return selection.finish();
 }
 void Backend::account_summary(Event &e) const {
     e.accounts = catalog_;
-    e.credentials = !catalog_.entries.empty();
+    e.credentials = catalog_.first_account() != nullptr;
     if (auto *first = catalog_.first_account())
         e.username = first->username;
 }
@@ -420,7 +476,7 @@ void Backend::initialize() {
                 auto secret = std::make_shared<Credential>();
                 secret->username = n == 1 ? L"20260088" : n == 2 ? L"20260089" : L"20260090";
                 secret->password = L"demo-only";
-                catalog_.entries.push_back({id, std::string(32, char('a' + n - 1)), secret->username, new_account_id()});
+                catalog_.entries.push_back({id, std::string(32, char('a' + n - 1)), secret->username, new_account_id(), secret->username, true});
                 auto portal = std::make_shared<Credential>();
                 portal->username = secret->username; portal->password = L"demo-portal";
                 demo_portal_values_[id] = std::move(portal);
@@ -447,10 +503,6 @@ void Backend::initialize() {
             logs_ = directory_ / L"logs";
             std::filesystem::create_directories(logs_);
             e.settings = load_settings(directory_);
-            if (options_.directory.empty() && e.settings.auto_start) {
-                try { set_auto_start(true, executable_); }
-                catch (const std::exception&) { log("startup_registration_failed"); }
-            }
             mode_ = e.settings.mode;
             preferences_ = e.settings;
             accounts_ = std::make_unique<AccountStore>(directory_);
@@ -481,6 +533,20 @@ void Backend::initialize() {
 void Backend::connect(bool startup) {
     const auto token = generation_.load();
     queue([this, token, startup] { start_auth(token, startup ? startup_connection_modes(preferences_) : std::vector<ConnectionMode>{}); });
+}
+void Backend::scheduled_reconnect() {
+    const bool active = running_.load();
+    const auto mode = session_mode_.load();
+    if (active) disconnect();
+    const auto token = generation_.load();
+    queue([this, token, active, mode] {
+        // Wait off the UI thread for the old session to finish signing out.
+        // A manual disconnect during this wait cancels the pending restart.
+        if (active && auth_thread_.joinable()) auth_thread_.join();
+        if (token != generation_.load()) return;
+        log("scheduled_reconnect");
+        start_auth(token, {active ? mode : mode_});
+    });
 }
 void Backend::disconnect() {
     ++generation_;
@@ -514,60 +580,6 @@ void Backend::approve_portal(std::string ticket) {
             Event e; e.kind = EventKind::PortalDetected; e.success = false; e.portal_ticket = ticket;
             e.message = L"认证页面保存失败，请重试"; post(std::move(e));
         }
-    });
-}
-void Backend::change_password(std::string id, std::string expected_secret, std::shared_ptr<PasswordEdit> input,
-                              unsigned request) {
-    queue([this,id=std::move(id),expected_secret=std::move(expected_secret),input=std::move(input),request] {
-        Event e; e.kind = EventKind::PasswordChanged; e.account_id = id; e.password_request = request;
-        struct Wipe { PasswordEdit* input; ~Wipe(){ if(input) input->clear(); } } wipe{input.get()};
-        try {
-            const auto* found = catalog_.find(id);
-            if (!input || !request || request <= password_request_) e.password_change.error = PasswordChangeError::AlreadySubmitted;
-            else if (!found || found->secret_id != expected_secret) e.password_change.error = PasswordChangeError::Stale;
-            else {
-                password_request_ = request;
-                const auto entry = *found;
-                Credential credential;
-                if (options_.demo) {
-                    const auto saved = demo_values_.find(id);
-                    if (saved == demo_values_.end()) throw std::runtime_error("Demo credential unavailable");
-                    credential.username = saved->second->username; credential.password = saved->second->password;
-                } else if (!accounts_ || !accounts_->read(entry,credential)) throw std::runtime_error("Saved credential unavailable");
-                PasswordChangeSender sender;
-                if (options_.demo) sender = [this](std::string_view,std::string_view,std::string_view,const std::atomic_bool*) {
-                    detail::HttpsResult reply; reply.state = detail::TransportState::Complete;
-                    reply.response.complete = true; reply.response.status = 200; reply.response.content_type = "text/plain;charset=utf-8";
-                    reply.response.body = options_.demo_password_unknown ? "unrecognized-demo-response"
-                                            : options_.demo_password_rejected ? "&success=2" : "&success=0";
-                    return reply;
-                };
-                PasswordChangeSession session(std::move(sender));
-                e.password_change = session.submit(credential,input->old_password,input->new_password,input->confirmation,
-                    &package_quit_,[this,&entry] { const auto* current = catalog_.find(entry.id);
-                        return !package_quit_ && current && current->secret_id == entry.secret_id; });
-                if (e.password_change.outcome == PasswordChangeOutcome::Success) {
-                    Credential updated_credential;
-                    updated_credential.username = credential.username; updated_credential.password = input->new_password;
-                    if (options_.demo) {
-                        auto updated = std::make_shared<Credential>(); updated->username = updated_credential.username;
-                        updated->password = updated_credential.password; demo_values_[id] = std::move(updated);
-                        auto row = std::find_if(catalog_.entries.begin(),catalog_.entries.end(),[&](const auto& item){return item.id == id;});
-                        row->secret_id = new_account_id();
-                    } else accounts_->save(catalog_,id,updated_credential);
-                    ++campus_epoch_;
-                    e.password_local_saved = true;
-                    log("password_changed");
-                } else log(e.password_change.outcome == PasswordChangeOutcome::Unknown ? "password_change_unknown" : "password_change_rejected");
-            }
-            e.message = password_change_result_text(e.password_change);
-        } catch (...) {
-            e.message = e.password_change.outcome == PasswordChangeOutcome::Success
-                            ? L"密码已修改，本机保存失败，请更新账号" : L"修改失败，请重试";
-        }
-        e.success = e.password_change.outcome == PasswordChangeOutcome::Success && e.password_local_saved;
-        account_summary(e);
-        post(std::move(e));
     });
 }
 bool Backend::prepare_wireless(unsigned token, const AccountInfo& account, std::wstring& problem) {
@@ -642,10 +654,10 @@ void Backend::start_auth(unsigned token, std::vector<ConnectionMode> startup_mod
         queue([this, token, remaining = std::move(remaining)] { start_auth(token, remaining); });
         return true;
     };
-    if (catalog_.entries.empty()) {
+    if (!catalog_.first_account()) {
         Event e;
         e.status = Status::Error;
-        e.message = L"请先保存账号";
+        e.message = L"请先绑定校园网账号";
         post(std::move(e));
         return;
     }
@@ -673,6 +685,7 @@ void Backend::start_auth(unsigned token, std::vector<ConnectionMode> startup_mod
         std::string wlan_profile;
     };
     auto catalog = catalog_;
+    std::erase_if(catalog.entries, [](const auto &row) { return row.secret_id.empty(); });
     session_mode_=mode;
     Event selected; selected.kind = EventKind::ModeSelected; selected.connection_mode = mode;
     post(std::move(selected));
@@ -995,6 +1008,22 @@ void Backend::start_auth(unsigned token, std::vector<ConnectionMode> startup_mod
         throw;
     }
 }
+void Backend::read_binding(std::string id, bool portal, std::function<void(const Credential*)> reply) {
+    queue([this, id = std::move(id), portal, reply = std::move(reply)] {
+        Credential saved;
+        const Credential *result = nullptr;
+        try {
+            if (const auto *entry = catalog_.find(id)) {
+                if (options_.demo) {
+                    const auto &values = portal ? demo_portal_values_ : demo_values_;
+                    if (auto it = values.find(id); it != values.end()) result = it->second.get();
+                } else if (accounts_ && (portal ? accounts_->read_portal(*entry, saved) : accounts_->read(*entry, saved)))
+                    result = &saved;
+            }
+        } catch (...) {}
+        reply(result);
+    });
+}
 void Backend::save_account(std::string id, std::shared_ptr<Credential> value, bool connect_after,
                            std::shared_ptr<Credential> portal_edit) {
     ++campus_epoch_;
@@ -1005,34 +1034,62 @@ void Backend::save_account(std::string id, std::shared_ptr<Credential> value, bo
         e.kind = EventKind::AccountsChanged;
         e.refresh_form = true;
         try {
-            validate_account_edit(catalog_, id, *value);
+            const auto *current = catalog_.find(id);
+            const bool portal_only = value->username.empty() && value->password.empty() &&
+                (id.empty() || (current && current->secret_id.empty()));
+            if (portal_only) {
+                if (!portal_edit || portal_edit->username.empty() || portal_edit->password.empty() ||
+                    (id.empty() && catalog_.entries.size() >= maximum_accounts))
+                    throw std::runtime_error("A portal login is required");
+            } else validate_account_edit(catalog_, id, *value);
             if (options_.demo) {
                 auto saved = std::make_shared<Credential>();
                 saved->username = value->username;
-                saved->password = value->password.empty() ? demo_values_.at(id)->password : value->password;
+                if (!portal_only) saved->password = value->password.empty() ? demo_values_.at(id)->password : value->password;
                 const auto *previous = catalog_.find(id);
-                const bool same_user = previous && previous->username == saved->username;
+                const bool keep_portal = previous && (previous->scoped_portal || previous->username == saved->username);
                 AccountInfo entry{previous ? previous->id : new_account_id(),
-                                  value->password.empty() ? previous->secret_id : new_account_id(), saved->username,
-                                  same_user ? previous->portal_secret_id : std::string{}};
-                if (portal_edit) entry.portal_secret_id = portal_edit->password.empty() ? std::string{} : new_account_id();
+                                  portal_only ? std::string{} : value->password.empty() ? previous->secret_id : new_account_id(), saved->username,
+                                  {}};
+                if (portal_edit && !portal_edit->password.empty()) {
+                    entry.portal_secret_id = new_account_id();
+                    entry.scoped_portal = !portal_edit->username.empty();
+                    entry.portal_username = entry.scoped_portal ? portal_edit->username : entry.username;
+                } else if (!portal_edit && keep_portal) {
+                    entry.portal_secret_id = previous->portal_secret_id;
+                    entry.portal_username = previous->portal_username;
+                    entry.scoped_portal = previous->scoped_portal;
+                }
                 if (previous) {
                     for (auto &row : catalog_.entries)
                         if (row.id == id)
                             row = entry;
                 } else
                     catalog_.entries.push_back(entry);
-                demo_values_[entry.id] = std::move(saved);
+                if (!portal_only) demo_values_[entry.id] = std::move(saved);
                 if (entry.portal_secret_id.empty()) demo_portal_values_.erase(entry.id);
                 else if (portal_edit) {
                     auto portal = std::make_shared<Credential>();
-                    portal->username = entry.username; portal->password = portal_edit->password;
+                    portal->username = entry.portal_username; portal->password = portal_edit->password;
                     demo_portal_values_[entry.id] = std::move(portal);
                 }
                 e.account_id = entry.id;
-            } else
+            } else {
+                // A legacy portal login shares the old network name. Preserve it as
+                // an explicit binding when the network login is replaced.
+                const auto *previous = catalog_.find(id);
+                Credential legacy;
+                auto *portal = portal_edit.get();
+                if (!portal && previous && !previous->scoped_portal && !previous->portal_secret_id.empty() &&
+                    previous->username != value->username) {
+                    if (!accounts_->read_portal(*previous, legacy))
+                        throw std::runtime_error("Saved portal login unavailable");
+                    portal = &legacy;
+                }
                 e.account_id = accounts_->save(catalog_, id, *value,
-                    portal_edit ? std::optional<std::wstring_view>{portal_edit->password} : std::nullopt);
+                    portal ? std::optional<std::wstring_view>{portal->password} : std::nullopt,
+                    portal ? std::wstring_view(portal->username) : std::wstring_view{});
+            }
             e.message = L"已保存";
             log("credentials_saved");
         } catch (const std::exception &) {
@@ -1167,7 +1224,7 @@ void Backend::load_logs(LogQuery query, unsigned request) {
             e.logs = selection.finish();
         } else
             try {
-                e.logs = read_log_records(logs_, query);
+                e.logs = query_logs_cached(query);
             } catch (const std::exception &) {
                 e.message = L"记录读取失败";
                 e.success = false;

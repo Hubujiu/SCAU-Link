@@ -1,6 +1,5 @@
 #include "service_query.hpp"
-#include <winrt/Windows.Data.Json.h>
-#include <winrt/Windows.Foundation.Collections.h>
+#include "json.hpp"
 #include <algorithm>
 #include <cwctype>
 #include <map>
@@ -123,7 +122,7 @@ bool permission(const std::vector<Attributes>& source, std::wstring_view id) {
     return text == L"true";
 }
 std::string form_user(std::wstring_view user) {
-    auto utf8 = winrt::to_string(user); Wipe utf8_wipe{utf8};
+    auto utf8 = json::wide_to_utf8_strict(user).value_or(std::string{}); Wipe utf8_wipe{utf8};
     std::string out; constexpr char hex[] = "0123456789ABCDEF";
     for (unsigned char ch : utf8) {
         if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.') out += char(ch);
@@ -181,7 +180,6 @@ std::wstring CampusSession::read(std::string_view method, std::string_view path,
     return std::move(*decoded);
 }
 void CampusSession::load_view(const std::atomic_bool* cancel) {
-    using namespace winrt::Windows::Data::Json;
     prepared_ = false; wipe(target_user_); target_user_.clear();
     if (!detail::valid_school_session(cookie_) || expected_user_.empty()) throw Failure{CampusError::Auth};
     stage_ = 3;
@@ -195,15 +193,16 @@ void CampusSession::load_view(const std::atomic_bool* cancel) {
     stage_ = 5;
     auto status = read("POST", refresh_path, {}, cancel); Wipe status_wipe{status};
     stage_ = 6;
-    const auto json = JsonObject::Parse(status);
-    if (std::wstring(json.GetNamedString(L"userId")) != expected_user_) throw Failure{CampusError::Auth};
-    const auto state = json.GetNamedValue(L"userState");
-    if (state.ValueType() != JsonValueType::Number) throw Failure{CampusError::Data};
-    const auto number = state.GetNumber();
-    view_.state = number == 2 ? CampusState::Normal : number == 1 ? CampusState::Paused : CampusState::Unknown;
+    const auto json_val = json::parse(status);
+    if (!json_val || !json_val->is_object()) throw Failure{CampusError::Data};
+    const auto user_id = json_val->wide_field("userId");
+    if (!user_id || *user_id != expected_user_) throw Failure{CampusError::Auth};
+    const auto number = json_val->number_field("userState");
+    if (!number) throw Failure{CampusError::Data};
+    view_.state = *number == 2 ? CampusState::Normal : *number == 1 ? CampusState::Paused : CampusState::Unknown;
     view_.online_devices.reset();
-    if (json.HasKey(L"onlineNum") && json.GetNamedValue(L"onlineNum").ValueType() == JsonValueType::String)
-        view_.online_devices = parse_device_count(std::wstring(json.GetNamedString(L"onlineNum")));
+    if (const auto online = json_val->wide_field("onlineNum"))
+        view_.online_devices = parse_device_count(*online);
     view_.can_pause = view_.state == CampusState::Normal && pause_permission;
     view_.can_resume = view_.state == CampusState::Paused && resume_permission;
     view_.error = CampusError::None;
@@ -279,11 +278,12 @@ CampusResult CampusSession::apply(CampusAction action, const std::atomic_bool* c
             : "/selfservice/module/userself/web/userself_ajax.jsf?methodName=userSelfOperationBean.newConfirmResume";
         result.request_sent = true;
         auto reply = read("POST", path, body, cancel); Wipe reply_wipe{reply};
-        using namespace winrt::Windows::Data::Json;
-        const auto json = JsonObject::Parse(reply);
-        const auto marker = std::wstring(json.GetNamedString(L"data"));
-        explicit_success = marker == (action == CampusAction::Pause ? L"toSelfPause" : L"toSelfResume");
-        explicit_rejection = !marker.empty() && !explicit_success;
+        const auto json_val = json::parse(reply);
+        if (!json_val || !json_val->is_object()) throw Failure{CampusError::Data};
+        const auto marker = json_val->wide_field("data");
+        if (!marker) throw Failure{CampusError::Data};
+        explicit_success = *marker == (action == CampusAction::Pause ? L"toSelfPause" : L"toSelfResume");
+        explicit_rejection = !marker->empty() && !explicit_success;
     } catch (...) { /* The request may have committed: never retry it. */ }
     refresh(cancel); // Read-only reconciliation, including timeout/unknown.
     if ((view_.error == CampusError::None && view_.state == desired) || explicit_success) {

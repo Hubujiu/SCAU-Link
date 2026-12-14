@@ -1,11 +1,9 @@
 #include "updates.hpp"
+#include "json.hpp"
 #include "release_config.hpp"
 #include <winhttp.h>
-#include <objbase.h>
 #include <bcrypt.h>
 #include <openssl/evp.h>
-#include <winrt/Windows.Data.Json.h>
-#include <winrt/Windows.Foundation.Collections.h>
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -16,42 +14,30 @@
 
 namespace scau::desktop::updates {
 namespace {
-using namespace winrt::Windows::Data::Json;
 constexpr std::size_t metadata_limit = 1024 * 1024;
-struct Apartment {
-    HRESULT result=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-    ~Apartment(){if(SUCCEEDED(result))CoUninitialize();}
-};
 struct Internet {
     HINTERNET value{};
     ~Internet() { if (value) WinHttpCloseHandle(value); }
 };
-std::wstring wide(std::string_view value) {
-    if (value.size() > metadata_limit) throw ERROR_INVALID_DATA;
-    if (value.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,value.data(),int(value.size()),nullptr,0);
-    if (!n) throw ERROR_INVALID_DATA;
-    std::wstring out(n,0);
-    MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,value.data(),int(value.size()),out.data(),n);
-    return out;
+std::wstring field(const json::Value& object, std::string_view name) {
+    const auto v = object.wide_field(name);
+    if (!v) throw ERROR_INVALID_DATA;
+    return *v;
+}
+bool boolean(const json::Value& object, std::string_view name) {
+    const auto v = object.bool_field(name);
+    if (!v) throw ERROR_INVALID_DATA;
+    return *v;
+}
+double number(const json::Value& object, std::string_view name) {
+    const auto v = object.number_field(name);
+    if (!v) throw ERROR_INVALID_DATA;
+    return *v;
 }
 std::string narrow(std::wstring_view value) {
-    if (value.empty()) return {};
-    const int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),int(value.size()),nullptr,0,nullptr,nullptr);
-    if (!n) throw ERROR_INVALID_DATA;
-    std::string out(n,0);
-    WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),int(value.size()),out.data(),n,nullptr,nullptr);
-    return out;
-}
-std::wstring field(const JsonObject& object,const wchar_t* name) {
-    if (!object.HasKey(name) || object.GetNamedValue(name).ValueType()!=JsonValueType::String)
-        throw ERROR_INVALID_DATA;
-    return std::wstring(object.GetNamedString(name));
-}
-bool boolean(const JsonObject& object,const wchar_t* name) {
-    if (!object.HasKey(name) || object.GetNamedValue(name).ValueType()!=JsonValueType::Boolean)
-        throw ERROR_INVALID_DATA;
-    return object.GetNamedBoolean(name);
+    const auto out = json::wide_to_utf8_strict(value, metadata_limit);
+    if (!out) throw ERROR_INVALID_DATA;
+    return *out;
 }
 bool valid_digest(std::string_view value) {
     return value.size()==64&&std::all_of(value.begin(),value.end(),[](char ch){return (ch>='0'&&ch<='9')||(ch>='a'&&ch<='f');});
@@ -162,26 +148,27 @@ bool allowed_download_url(std::wstring_view text,bool redirected) {
     if (host==L"github.com") return path.starts_with(L"/Hubujiu/SCAU-Link/releases/download/") && path.find(L"..") ==path.npos;
     return redirected && (host==L"release-assets.githubusercontent.com" || host==L"objects.githubusercontent.com");
 }
-std::optional<Candidate> select_release(std::string_view json,std::wstring_view current,bool allow_preview) {
+std::optional<Candidate> select_release(std::string_view body,std::wstring_view current,bool allow_preview) {
     try {
         const auto installed=parse_version(current);if(!installed)return {};
-        const auto releases=JsonArray::Parse(wide(json));
-        if(releases.Size()>20)return {};
+        const auto releases=json::parse(body);
+        if(!releases || !releases->is_array() || releases->array.size()>20)return {};
         std::optional<Candidate> best;std::optional<Version> selected;
-        for(const auto& raw:releases) {
+        for(const auto& item:releases->array) {
             try {
-                const auto item=raw.GetObject();
-                const bool preview=boolean(item,L"prerelease");
-                if(boolean(item,L"draft") || (preview&&!allow_preview))continue;
-                const auto tag=field(item,L"tag_name");const auto version=version_from_tag(tag,preview);
+                if(!item.is_object())continue;
+                const bool preview=boolean(item,"prerelease");
+                if(boolean(item,"draft") || (preview&&!allow_preview))continue;
+                const auto tag=field(item,"tag_name");const auto version=version_from_tag(tag,preview);
                 if(!version || *version<*installed || (*version==*installed && !(allow_preview&&!preview)))continue;
                 if(selected && (*version<*selected || (*version==*selected && (preview || !best->preview))))continue;
                 Candidate candidate;candidate.tag=tag;candidate.preview=preview;
-                const auto assets=item.GetNamedArray(L"assets");if(assets.Size()>100)continue;
-                for(const auto& value:assets) {
-                    const auto asset=value.GetObject();
-                    if(field(asset,L"state")!=L"uploaded")continue;
-                    const auto name=field(asset,L"name");const auto url=field(asset,L"browser_download_url");
+                const auto* assets=item.get("assets");
+                if(!assets || !assets->is_array() || assets->array.size()>100)continue;
+                for(const auto& asset:assets->array) {
+                    if(!asset.is_object())continue;
+                    if(field(asset,"state")!=L"uploaded")continue;
+                    const auto name=field(asset,"name");const auto url=field(asset,"browser_download_url");
                     if(url!=prefix()+tag+L"/"+name)continue;
                     if(name==L"SCAU-Link-update.json")candidate.manifest_url=url;
                     if(name==L"SCAU-Link-update.sig")candidate.signature_url=url;
@@ -206,18 +193,20 @@ std::optional<Manifest> verify_manifest(std::string_view payload,std::string_vie
         if(!key||!context||EVP_DigestVerifyInit(context.get(),nullptr,nullptr,nullptr,key.get())!=1||
            EVP_DigestVerify(context.get(),reinterpret_cast<const unsigned char*>(signature.data()),signature.size(),
                reinterpret_cast<const unsigned char*>(payload.data()),payload.size())!=1)return {};
-        const auto object=JsonObject::Parse(wide(payload));
-        if(object.Size()!=9||object.GetNamedNumber(L"schema")!=1||field(object,L"architecture")!=L"x64")return {};
-        Manifest out;out.version=field(object,L"version");out.tag=field(object,L"tag");
-        const auto channel=field(object,L"channel");
+        const auto parsed=json::parse(payload);
+        if(!parsed || !parsed->is_object())return {};
+        const auto& object=*parsed;
+        if(object.object.size()!=9||number(object,"schema")!=1||field(object,"architecture")!=L"x64")return {};
+        Manifest out;out.version=field(object,"version");out.tag=field(object,"tag");
+        const auto channel=field(object,"channel");
         if(channel!=L"preview"&&channel!=L"stable")return {};
         out.preview=channel==L"preview";
         if(!parse_version(out.version)||out.tag!=tag||out.tag!=tag_for(out.version,out.preview)||(out.preview&&!allow_preview))return {};
-        out.filename=field(object,L"filename");out.url=field(object,L"url");
+        out.filename=field(object,"filename");out.url=field(object,"url");
         if(out.filename!=filename_for(out.version,out.preview)||out.url!=prefix()+out.tag+L"/"+out.filename)return {};
-        out.sha256=narrow(field(object,L"sha256"));
-        if(out.sha256.size()!=64||std::any_of(out.sha256.begin(),out.sha256.end(),[](char c){return !(c>='0'&&c<='9')&&!(c>='a'&&c<='f');}))return {};
-        const double size=object.GetNamedNumber(L"size");
+        out.sha256=narrow(field(object,"sha256"));
+        if(!valid_digest(out.sha256))return {};
+        const double size=number(object,"size");
         if(size<1||size>maximum_installer_size||size!=static_cast<std::uint64_t>(size))return {};
         out.size=static_cast<std::uint64_t>(size);return out;
     } catch(...) {return {};}
@@ -233,21 +222,23 @@ std::optional<LiveManifest> verify_live_manifest(std::string_view payload,std::s
         if(!key||!context||EVP_DigestVerifyInit(context.get(),nullptr,nullptr,nullptr,key.get())!=1||
            EVP_DigestVerify(context.get(),reinterpret_cast<const unsigned char*>(signature.data()),signature.size(),
                reinterpret_cast<const unsigned char*>(payload.data()),payload.size())!=1)return {};
-        const auto object=JsonObject::Parse(wide(payload));
-        if(object.Size()!=9||object.GetNamedNumber(L"schema")!=1||field(object,L"version")!=installer.version||
-           field(object,L"tag")!=installer.tag||narrow(field(object,L"installerSha256"))!=installer.sha256)return {};
+        const auto parsed=json::parse(payload);
+        if(!parsed || !parsed->is_object())return {};
+        const auto& object=*parsed;
+        if(object.object.size()!=9||number(object,"schema")!=1||field(object,"version")!=installer.version||
+           field(object,"tag")!=installer.tag||narrow(field(object,"installerSha256"))!=installer.sha256)return {};
         LiveManifest out;out.bundle=installer;
         const auto expected=L"SCAU-Link-"+installer.version+L"-Live-x64"+(installer.preview?L"-preview":L"")+L".bin";
-        out.bundle.filename=field(object,L"filename");out.bundle.url=field(object,L"url");
-        out.bundle.sha256=narrow(field(object,L"sha256"));
-        const double size=object.GetNamedNumber(L"size");
+        out.bundle.filename=field(object,"filename");out.bundle.url=field(object,"url");
+        out.bundle.sha256=narrow(field(object,"sha256"));
+        const double size=number(object,"size");
         if(out.bundle.filename!=expected||out.bundle.url!=prefix()+installer.tag+L"/"+expected||
            !valid_digest(out.bundle.sha256)||size<12||size>maximum_installer_size||size!=static_cast<std::uint64_t>(size))return {};
         out.bundle.size=static_cast<std::uint64_t>(size);
-        const auto protected_values=object.GetNamedObject(L"protected");
-        if(protected_values.Size()!=protected_files.size())return {};
+        const auto* protected_values=object.get("protected");
+        if(!protected_values||!protected_values->is_object()||protected_values->object.size()!=protected_files.size())return {};
         for(std::size_t i=0;i<protected_files.size();++i) {
-            out.protected_hashes[i]=narrow(field(protected_values,protected_files[i]));
+            out.protected_hashes[i]=narrow(field(*protected_values,narrow(protected_files[i])));
             if(!valid_digest(out.protected_hashes[i]))return {};
         }
         return out;
@@ -257,14 +248,22 @@ bool verify_installer(const std::filesystem::path& file,const Manifest& manifest
     try {
         if(manifest.size<1||manifest.size>maximum_installer_size||std::filesystem::file_size(file)!=manifest.size)return false;
         std::ifstream stream(file,std::ios::binary);if(!stream)return false;
-        std::unique_ptr<EVP_MD_CTX,decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(),EVP_MD_CTX_free);
-        if(!ctx||EVP_DigestInit_ex(ctx.get(),EVP_sha256(),nullptr)!=1)return false;
-        std::array<char,65536> buffer{};std::uint64_t count=0;
-        while(stream) {stream.read(buffer.data(),buffer.size());const auto n=stream.gcount();count+=n;
-            if(n>0&&EVP_DigestUpdate(ctx.get(),buffer.data(),static_cast<std::size_t>(n))!=1)return false;}
-        std::array<unsigned char,32> digest{};unsigned size{};
-        return stream.eof()&&count==manifest.size&&EVP_DigestFinal_ex(ctx.get(),digest.data(),&size)==1&&
-            size==digest.size()&&hex(digest.data(),digest.size())==manifest.sha256;
+        BCRYPT_ALG_HANDLE alg{};
+        if(BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)return false;
+        struct AlgGuard{BCRYPT_ALG_HANDLE h;~AlgGuard(){BCryptCloseAlgorithmProvider(h,0);}} ag{alg};
+        BCRYPT_HASH_HANDLE hash{};
+        if(BCryptCreateHash(alg,&hash,nullptr,0,nullptr,0,0)<0)return false;
+        struct HashGuard{BCRYPT_HASH_HANDLE h;~HashGuard(){BCryptDestroyHash(h);}} hg{hash};
+        std::array<unsigned char,65536> buffer{};std::uint64_t count=0;
+        while(stream) {
+            stream.read(reinterpret_cast<char*>(buffer.data()),buffer.size());
+            const auto n=stream.gcount();count+=n;
+            if(n>0&&BCryptHashData(hash,buffer.data(),static_cast<ULONG>(n),0)<0)return false;
+        }
+        std::array<unsigned char,32> digest{};
+        return stream.eof()&&count==manifest.size&&
+               BCryptFinishHash(hash,digest.data(),static_cast<ULONG>(digest.size()),0)>=0&&
+               hex(digest.data(),digest.size())==manifest.sha256;
     } catch(...) {return false;}
 }
 bool can_install(bool running,bool interaction,bool idle) noexcept {return !running&&!interaction&&idle;}
@@ -361,7 +360,6 @@ void Manager::tick(bool idle) {
     else if(!busy(state.phase)&&state.phase!=Phase::Ready&&state.phase!=Phase::Applied&&now()>=next_check_)check_now();
 }
 void Manager::work() {
-    Apartment apartment;
     cleanup_live_backups(options_.installation);
     // Cache verification is lazy and off the UI thread, including the installer hash.
     try {
@@ -373,7 +371,9 @@ void Manager::work() {
         }catch(...){}
         try {
             payload_=read(cache()/L"SCAU-Link-update.json",8192);signature_=read(cache()/L"SCAU-Link-update.sig",64);
-            const auto tag=field(JsonObject::Parse(wide(payload_)),L"tag");
+            const auto parsed_cache=json::parse(payload_);
+            if(!parsed_cache||!parsed_cache->is_object())throw ERROR_INVALID_DATA;
+            const auto tag=field(*parsed_cache,"tag");
             auto pending=verify_manifest(payload_,signature_,tag,true,options_.public_key);
             if(pending&&(!pending->preview||options_.allow_preview)&&newer(*pending,options_.current,options_.allow_preview)) {
                 manifest_=std::move(pending);
@@ -417,7 +417,7 @@ void Manager::work() {
 void Manager::check() {
     const auto body=get(options_.fetch,L"https://api.github.com/repos/Hubujiu/SCAU-Link/releases?per_page=20",metadata_limit,cancel_);
     // Malformed metadata is a failed check, never a claim that this is the latest build.
-    const auto list=JsonArray::Parse(wide(body));if(list.Size()>20)throw ERROR_INVALID_DATA;
+    const auto list=json::parse(body);if(!list||!list->is_array()||list->array.size()>20)throw ERROR_INVALID_DATA;
     const auto candidate=select_release(body,options_.current,options_.allow_preview);
     if(!candidate){next_check_=now()+21600;write(options_.directory/L"checked-at.txt",std::to_string(now()));set(Phase::Current);return;}
     const auto payload=get(options_.fetch,candidate->manifest_url,8192,cancel_);

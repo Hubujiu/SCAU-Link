@@ -85,6 +85,27 @@ int wmain() {
         {
             BackendOptions options; options.demo_first_run = true;
             Fixture f(options);
+            auto portal = std::make_shared<Credential>();
+            portal->username = L"portal-first"; portal->password = L"demo-portal";
+            f.backend->save_account({}, std::make_shared<Credential>(), false, portal);
+            f.wait([&] { return f.events.back().kind == EventKind::AccountsChanged; });
+            require(!f.events.back().credentials && f.events.back().accounts.entries.size() == 1,
+                    "An independent portal login does not count as network credentials");
+            f.backend->connect();
+            f.wait([&] { return f.state(Status::Error); });
+            require(f.attempts().empty(), "A portal-only login must never be tried on the network");
+            auto network = std::make_shared<Credential>();
+            network->username = L"network-only"; network->password = L"demo-only";
+            f.backend->save_account({}, network);
+            f.wait([&] { return f.events.back().kind == EventKind::AccountsChanged; });
+            const auto eligible = f.events.back().accounts.entries.at(1).id;
+            f.backend->connect();
+            f.wait([&] { return f.state(Status::Online); });
+            require(f.attempts() == std::vector<std::string>{eligible}, "Skip portal-only rows in login order");
+        }
+        {
+            BackendOptions options; options.demo_first_run = true;
+            Fixture f(options);
             auto network = std::make_shared<Credential>();
             network->username = L"fixture-network-user"; network->password = L"demo-only";
             f.backend->save_account({}, network);
@@ -112,6 +133,19 @@ int wmain() {
             const auto saved = *f.events.back().accounts.find(row.id);
             require(saved.secret_id == row.secret_id && !saved.portal_secret_id.empty() && probe(L"", 4),
                     "The test button can use the independently saved portal password");
+            auto separate = std::make_shared<Credential>();
+            separate->username = L"fixture-portal-user"; separate->password = L"demo-portal";
+            auto keep = std::make_shared<Credential>(); keep->username = row.username;
+            f.backend->save_account(row.id, keep, false, separate);
+            f.wait([&] { return f.events.back().kind == EventKind::AccountsChanged; });
+            const auto split = *f.events.back().accounts.find(row.id);
+            require(split.username == row.username && split.secret_id == row.secret_id &&
+                        split.portal_username == L"fixture-portal-user" && !probe(L"", 5),
+                    "A different portal name must never reuse its password under the network name");
+            auto input = std::make_shared<Credential>(); input->username = split.portal_username;
+            f.backend->test_portal(row.id, input, 6);
+            f.wait([&] { return f.events.back().kind == EventKind::PortalTest && f.events.back().portal_test_request == 6; });
+            require(f.events.back().success, "Saved portal login must work with its own username");
             f.backend->connect();
             f.wait([&] { return f.state(Status::Online); });
             require(f.attempts() == std::vector<std::string>{row.id}, "Network login uses the same account after a portal-only edit");
@@ -155,6 +189,12 @@ int wmain() {
             for(const auto& e:f.events)if(e.kind==EventKind::ModeSelected)chosen.push_back(e.connection_mode);
             require(chosen==std::vector<ConnectionMode>{ConnectionMode::Wired,ConnectionMode::WirelessWeb},
                 "Startup must follow configured order and stop after a successful mode");
+            f.events.clear();
+            f.backend->scheduled_reconnect();
+            f.wait([&]{return f.state(Status::Online);});
+            require(f.state(Status::Offline) && std::any_of(f.events.begin(), f.events.end(), [](const auto& e){
+                return e.kind == EventKind::ModeSelected && e.connection_mode == ConnectionMode::WirelessWeb;
+            }), "Scheduled reconnect must first sign out and reuse the successful connection mode");
             f.backend->disconnect();f.wait([&]{return !f.backend->running() && f.state(Status::Offline);});
             f.events.clear();f.backend->connect(false);
             f.wait([&]{return f.state(Status::Online);});
@@ -237,50 +277,6 @@ int wmain() {
             f.backend->save_preferences({});
             f.wait([&] {return f.events.back().kind == EventKind::SettingsSaved;});
             require(!f.state(Status::Online),"Disconnect revokes an outstanding wireless approval");
-        }
-        for (int outcome = 0; outcome < 3; ++outcome) {
-            BackendOptions options; options.demo_password_unknown = outcome == 1; options.demo_password_rejected = outcome == 2;
-            Fixture f(options); const auto account = f.events.front().accounts.entries.front();
-            auto input = std::make_shared<PasswordEdit>(); input->old_password = L"demo-only";
-            input->new_password = input->confirmation = L"new-demo-only";
-            const auto result = [&](unsigned request) -> const Event* {
-                const auto found = std::find_if(f.events.begin(),f.events.end(),[&](const auto& e){
-                    return e.kind == EventKind::PasswordChanged && e.password_request == request;
-                });
-                return found == f.events.end() ? nullptr : &*found;
-            };
-            f.backend->change_password(account.id,account.secret_id,input,1);
-            f.wait([&] {return result(1) != nullptr;});
-            const auto* changed = result(1);
-            require(changed->password_change.request_sent && changed->success == (outcome == 0) &&
-                    changed->password_local_saved == (outcome == 0),"Only explicit success commits the saved credential");
-            const auto updated = *changed->accounts.find(account.id);
-            require((updated.secret_id != account.secret_id) == (outcome == 0) &&
-                    input->old_password.empty() && input->new_password.empty() && input->confirmation.empty() &&
-                    f.attempts().empty() && !f.backend->running(),
-                    "Password change clears input, preserves account on failure, and cannot start network authentication");
-            require(changed->password_change.outcome == (outcome == 0 ? PasswordChangeOutcome::Success :
-                outcome == 1 ? PasswordChangeOutcome::Unknown : PasswordChangeOutcome::Rejected),"Exact remote outcome reaches UI");
-            auto replay = std::make_shared<PasswordEdit>(); replay->old_password = outcome ? L"demo-only" : L"new-demo-only";
-            replay->new_password = replay->confirmation = L"another-demo";
-            f.backend->change_password(account.id,updated.secret_id,replay,1);
-            f.wait([&] {return std::count_if(f.events.begin(),f.events.end(),[](const auto& e){return e.kind == EventKind::PasswordChanged;}) == 2;});
-            require(!f.events.back().password_change.request_sent &&
-                    f.events.back().password_change.error == PasswordChangeError::AlreadySubmitted,
-                    "Repeated request ID cannot cause a second password mutation");
-            if (outcome == 0) {
-                auto stale = std::make_shared<PasswordEdit>(); stale->old_password = L"new-demo-only";
-                stale->new_password = stale->confirmation = L"third-demo";
-                f.backend->change_password(account.id,account.secret_id,stale,2);
-                f.wait([&] {return result(2) != nullptr;});
-                require(!result(2)->password_change.request_sent && result(2)->password_change.error == PasswordChangeError::Stale,
-                        "A stale account snapshot cannot submit changed credentials");
-                auto verify = std::make_shared<PasswordEdit>(); verify->old_password = L"new-demo-only";
-                verify->new_password = verify->confirmation = L"third-demo";
-                f.backend->change_password(account.id,updated.secret_id,verify,3);
-                f.wait([&] {return result(3) != nullptr;});
-                require(result(3)->success,"A successful change must actually replace the saved password for future use");
-            }
         }
         {
             BackendOptions options; options.demo_first_run = true;

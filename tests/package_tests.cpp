@@ -1,7 +1,6 @@
 #include "desktop/package_query.hpp"
 #include "desktop/package_retry.hpp"
 #include "selfservice_crypto.hpp"
-#include <winrt/base.h>
 #include <iostream>
 #include <stdexcept>
 
@@ -9,7 +8,6 @@ using namespace scau::desktop;
 void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 int main() {
     try {
-        winrt::init_apartment(winrt::apartment_type::multi_threaded);
         {
             PackageCooldown cooldown;
             cooldown.record(PackageState::TlsError, 1000);
@@ -165,11 +163,8 @@ int main() {
                     "A BOM and surrounding whitespace do not hide a known summary; a real zero remains known");
         }
         std::cout << "PASS: exact money/calendar formats, known billing envelope, pricing readiness, missing fields and unchanged server dates\n";
-        winrt::uninit_apartment(); return 0;
-    } catch (const winrt::hresult_error& e) {
-        std::cerr << "WinRT error: " << std::hex << static_cast<unsigned>(e.code()) << '\n';
-        return 1;
+        return 0;
     } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n'; winrt::uninit_apartment(); return 1;
+        std::cerr << e.what() << '\n'; return 1;
     }
 }

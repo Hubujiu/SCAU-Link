@@ -3,8 +3,10 @@
 #include <windows.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
+#include <shlobj.h>
 #include <winioctl.h>
 #include "connection_setup.hpp"
+#include "platform.hpp"
 #include "profile_store.hpp"
 #include <algorithm>
 #include <cstring>
@@ -220,5 +222,28 @@ NetworkReadySignal::~NetworkReadySignal() {
 }
 void NetworkReadySignal::wait(unsigned milliseconds) const {
     if (event_) WaitForSingleObject(event_,milliseconds); else Sleep(milliseconds);
+}
+void Credential::clear() noexcept {
+    if (!username.empty()) SecureZeroMemory(username.data(), username.size() * sizeof(wchar_t));
+    if (!password.empty()) SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
+    username.clear();
+    password.clear();
+}
+std::wstring utf8_to_wide(std::string_view value) {
+    if (value.empty()) return {};
+    const auto n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), int(value.size()), nullptr, 0);
+    if (!n) return L"记录无法显示";
+    std::wstring out(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), int(value.size()), out.data(), n);
+    return out;
+}
+std::filesystem::path data_directory() {
+    PWSTR value{};
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &value)))
+        throw std::runtime_error("Cannot locate application data");
+    std::filesystem::path path = std::filesystem::path(value) / L"ScauLink";
+    CoTaskMemFree(value);
+    std::filesystem::create_directories(path);
+    return path;
 }
 } // namespace scau::desktop

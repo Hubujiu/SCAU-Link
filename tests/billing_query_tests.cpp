@@ -1,5 +1,5 @@
 #include "desktop/package_query.hpp"
-#include <winrt/base.h>
+#include "desktop/json.hpp"
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -24,7 +24,7 @@ struct Fixture {
     std::atomic_bool cancel = false;
     static HttpsResult response(std::wstring_view text, std::string cookie = {}) {
         HttpsResult out; out.state = TransportState::Complete; out.response.complete = true; out.response.status = 200;
-        out.response.body = winrt::to_string(text); out.response.content_type = "text/html; charset=utf-8";
+        out.response.body = json::wide_to_utf8_strict(text).value(); out.response.content_type = "text/html; charset=utf-8";
         out.response.session_cookie = std::move(cookie); return out;
     }
     PackageInfo query(PackageDiagnostics* diagnostic = nullptr) {
@@ -75,7 +75,6 @@ struct Fixture {
 }
 int main() {
     try {
-        winrt::init_apartment(winrt::apartment_type::multi_threaded);
         const auto today = std::chrono::year{2026}/11/14;
         const auto parsed = parse_package_detail(overview());
         require(parsed.cycle_fee == 2450 && parsed.cycle_days == 31 && !parsed.monthly_fee && !parsed.next_charge &&
@@ -196,7 +195,7 @@ int main() {
             std::wstring short_reply;
             for (unsigned i = 0; i < 21; ++i) short_reply += L"\r\n";
             short_reply += L"&errorMsg=0&";
-            require(winrt::to_string(short_reply).size() == 54, "Synthetic short-reply regression has the observed response size");
+            require(json::wide_to_utf8_strict(short_reply).value().size() == 54, "Synthetic short-reply regression has the observed response size");
             f.summary_override = short_reply; PackageDiagnostics d; const auto info = f.query(&d);
             require(f.requests == 1 && d.http_status == 200 && d.http_complete && d.response_bytes == 54 &&
                     d.legacy_error_code == 0 && d.summary_result == PackageSummaryResult::LegacyRejected &&
@@ -226,8 +225,8 @@ int main() {
         { Fixture f; f.cancel_after_detail = true; const auto info = f.query();
           require(f.requests == 3 && info.balance == 12345 && !info.cycle_fee, "Cancellation prevents the additional overview request"); }
         std::cout << "PASS: fixed-day/monthly expiry forecasts, exact/estimated separation, calendar/funding/state limits, isolated read-only request flow and fallback\n";
-        winrt::uninit_apartment(); return 0;
+        return 0;
     } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n'; winrt::uninit_apartment(); return 1;
+        std::cerr << e.what() << '\n'; return 1;
     }
 }

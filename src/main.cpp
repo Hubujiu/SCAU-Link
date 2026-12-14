@@ -7,7 +7,6 @@
 #include <tlhelp32.h>
 #include <powrprof.h>
 #include <bcrypt.h>
-#include <roapi.h>
 #include "protocol.hpp"
 #include "profile_store.hpp"
 #include "observation.hpp"
@@ -317,12 +316,6 @@ public:
     WorkerStopWatcher(const WorkerStopWatcher&)=delete;
     WorkerStopWatcher& operator=(const WorkerStopWatcher&)=delete;
 };
-class RuntimeApartment {
-    bool initialized_=false;
-public:
-    RuntimeApartment(){const auto result=RoInitialize(RO_INIT_MULTITHREADED);if(FAILED(result))throw std::runtime_error("Cannot initialize the wireless worker runtime");initialized_=true;}
-    ~RuntimeApartment(){if(initialized_)RoUninitialize();}
-};
 void decode_worker_gbk(std::string_view input,std::wstring& output) {
     if(input.empty() || input.size()>256 || input.find('\0')!=input.npos)throw std::runtime_error("Invalid private worker credential encoding");
     const auto size=MultiByteToWideChar(936,MB_ERR_INVALID_CHARS,input.data(),static_cast<int>(input.size()),nullptr,0);
@@ -373,7 +366,6 @@ int run_wireless_worker(const Options& config,Logger& logger,Credentials& suppli
     Handle instance;
     instance.value=CreateMutexW(nullptr,FALSE,instance_name.c_str());
     if(!instance.value || GetLastError()==ERROR_ALREADY_EXISTS)throw std::runtime_error("A wireless worker already owns this adapter");
-    RuntimeApartment apartment;
     scau::desktop::Credential credential;
     decode_worker_gbk(supplied.username,credential.username);
     decode_worker_gbk(supplied.password,credential.password);

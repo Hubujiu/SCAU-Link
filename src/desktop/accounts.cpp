@@ -20,8 +20,9 @@ void validate_catalog(const AccountCatalog &catalog) {
         throw std::runtime_error("Too many accounts");
     std::set<std::string> ids, secrets;
     for (const auto &entry : catalog.entries)
-        if (!valid_id(entry.id) || !valid_id(entry.secret_id) || !ids.insert(entry.id).second ||
-            !secrets.insert(entry.secret_id).second || (!entry.portal_secret_id.empty() &&
+        if (!valid_id(entry.id) || !ids.insert(entry.id).second ||
+            (entry.secret_id.empty() ? entry.portal_secret_id.empty()
+                                     : !valid_id(entry.secret_id) || !secrets.insert(entry.secret_id).second) || (!entry.portal_secret_id.empty() &&
             (!valid_id(entry.portal_secret_id) || !secrets.insert(entry.portal_secret_id).second)))
             throw std::runtime_error("Invalid account catalog");
 }
@@ -39,7 +40,9 @@ const AccountInfo *AccountCatalog::find(std::string_view id) const noexcept {
     return nullptr;
 }
 const AccountInfo *AccountCatalog::first_account() const noexcept {
-    return entries.empty() ? nullptr : &entries.front();
+    for (const auto &entry : entries)
+        if (!entry.secret_id.empty()) return &entry;
+    return nullptr;
 }
 std::string new_account_id() {
     GUID id{};
@@ -113,6 +116,10 @@ std::wstring AccountStore::target(std::string_view secret) const {
         throw std::runtime_error("Invalid credential identifier");
     return prefix_ + L"/" + std::wstring(secret.begin(), secret.end());
 }
+std::wstring AccountStore::portal_target(const AccountInfo &entry) const {
+    if (!entry.scoped_portal) return target(entry.portal_secret_id);
+    return target(entry.id) + L"/portal/" + std::wstring(entry.portal_secret_id.begin(), entry.portal_secret_id.end());
+}
 void AccountStore::commit(const AccountCatalog &catalog) const {
     validate_catalog(catalog);
     std::filesystem::create_directories(directory_);
@@ -131,13 +138,15 @@ void AccountStore::commit(const AccountCatalog &catalog) const {
         throw std::runtime_error("Cannot write account catalog");
     const bool has_portal = std::any_of(catalog.entries.begin(), catalog.entries.end(),
         [](const auto& entry) { return !entry.portal_secret_id.empty(); });
-    file.write(has_portal ? "SCAUAC03" : "SCAUAC02", 8);
+    const bool portal_only = std::any_of(catalog.entries.begin(), catalog.entries.end(),
+        [](const auto& entry) { return entry.secret_id.empty(); });
+    file.write(portal_only ? "SCAUAC04" : has_portal ? "SCAUAC03" : "SCAUAC02", 8);
     const auto count = static_cast<unsigned>(catalog.entries.size());
     for (unsigned n = 0; n < 4; ++n)
         file.put(char((count >> (8 * n)) & 255));
     for (const auto &entry : catalog.entries) {
         file.write(entry.id.data(), 32);
-        file.write(entry.secret_id.data(), 32);
+        file.write(entry.secret_id.empty() ? no_portal_secret.data() : entry.secret_id.data(), 32);
         if (has_portal)
             file.write(entry.portal_secret_id.empty() ? no_portal_secret.data() : entry.portal_secret_id.data(), 32);
     }
@@ -164,7 +173,8 @@ AccountCatalog AccountStore::load() {
     std::ifstream file(path, std::ios::binary);
     std::string data((std::istreambuf_iterator<char>(file)), {});
     const bool legacy = data.starts_with("SCAUAC01");
-    const bool has_portal = data.starts_with("SCAUAC03");
+    const bool independent = data.starts_with("SCAUAC04");
+    const bool has_portal = independent || data.starts_with("SCAUAC03");
     const std::size_t header = legacy ? 44 : 12;
     const std::size_t row_size = has_portal ? 96 : 64;
     if (data.size() < header || (!legacy && !has_portal && !data.starts_with("SCAUAC02")))
@@ -179,38 +189,66 @@ AccountCatalog AccountStore::load() {
         const auto offset = header + row_size * n;
         auto portal = has_portal ? data.substr(offset + 64, 32) : std::string{};
         if (portal == no_portal_secret) portal.clear();
-        catalog.entries.push_back({data.substr(offset, 32), data.substr(offset + 32, 32), {}, std::move(portal)});
+        auto network = data.substr(offset + 32, 32);
+        if (independent && network == no_portal_secret) network.clear();
+        catalog.entries.push_back({data.substr(offset, 32), std::move(network), {}, std::move(portal)});
     }
     validate_catalog(catalog);
     AccountCatalog available;
     for (auto &entry : catalog.entries) {
         Credential saved;
-        if (read(entry, saved)) {
+        if (entry.secret_id.empty() || read(entry, saved)) {
             entry.username = saved.username;
+            if (!entry.portal_secret_id.empty()) {
+                Credential portal;
+                entry.scoped_portal = true;
+                if (!read_portal(entry, portal)) entry.scoped_portal = false;
+                if (entry.scoped_portal || read_portal(entry, portal)) entry.portal_username = portal.username;
+            }
+            if (entry.username.empty() && entry.portal_username.empty()) continue;
             available.entries.push_back(std::move(entry));
         }
     }
     return available;
 }
 bool AccountStore::read(const AccountInfo &entry, Credential &value) const {
+    if (entry.secret_id.empty()) { value.clear(); return false; }
     return CredentialStore(target(entry.secret_id)).read(value);
 }
 bool AccountStore::read_portal(const AccountInfo &entry, Credential &value) const {
     value.clear();
-    if (entry.portal_secret_id.empty() || !CredentialStore(target(entry.portal_secret_id)).read(value)) return false;
-    if (value.username == entry.username) return true;
+    if (entry.portal_secret_id.empty() || !CredentialStore(portal_target(entry)).read(value)) return false;
+    if (entry.scoped_portal ? (!value.username.empty() && (entry.portal_username.empty() || value.username == entry.portal_username))
+                            : value.username == entry.username) return true;
     value.clear();
     return false;
 }
 std::string AccountStore::save(AccountCatalog &catalog, std::string_view id, const Credential &value,
-                               std::optional<std::wstring_view> portal_password) {
-    validate_account_edit(catalog, id, value);
+                               std::optional<std::wstring_view> portal_password, std::wstring_view portal_username) {
     const auto *previous = catalog.find(id);
+    const bool portal_only = value.username.empty() && value.password.empty() &&
+        (id.empty() || (previous && previous->secret_id.empty()));
+    if (portal_only) {
+        if (!portal_password || portal_password->empty() || portal_username.empty() ||
+            (id.empty() && catalog.entries.size() >= maximum_accounts))
+            throw std::runtime_error("A portal login is required");
+    } else validate_account_edit(catalog, id, value);
     const bool same_user = previous && previous->username == value.username;
     AccountInfo entry{previous ? previous->id : new_account_id(),
-                      value.password.empty() ? previous->secret_id : new_account_id(), value.username,
-                      same_user ? previous->portal_secret_id : std::string{}};
-    if (portal_password) entry.portal_secret_id = portal_password->empty() ? std::string{} : new_account_id();
+                      portal_only ? std::string{} : value.password.empty() ? previous->secret_id : new_account_id(), value.username,
+                      {}};
+    if (portal_password && !portal_password->empty()) {
+        if (portal_username.size() > 256 || portal_username.find(L'\0') != std::wstring_view::npos ||
+            portal_password->size() > 256 || portal_password->find(L'\0') != std::wstring_view::npos)
+            throw std::runtime_error("Invalid portal fields");
+        entry.portal_secret_id = new_account_id();
+        entry.scoped_portal = !portal_username.empty();
+        entry.portal_username = entry.scoped_portal ? portal_username : std::wstring_view(value.username);
+    } else if (!portal_password && previous && (same_user || previous->scoped_portal)) {
+        entry.portal_secret_id = previous->portal_secret_id;
+        entry.portal_username = previous->portal_username;
+        entry.scoped_portal = previous->scoped_portal;
+    }
     AccountCatalog next = catalog;
     if (previous)
         for (auto &old : next.entries)
@@ -219,19 +257,19 @@ std::string AccountStore::save(AccountCatalog &catalog, std::string_view id, con
     if (!previous)
         next.entries.push_back(entry);
     const auto new_network = value.password.empty() ? std::wstring{} : target(entry.secret_id);
-    const auto new_portal = portal_password && !portal_password->empty() ? target(entry.portal_secret_id) : std::wstring{};
-    const auto old_network = previous && previous->secret_id != entry.secret_id ? target(previous->secret_id) : std::wstring{};
+    const auto new_portal = portal_password && !portal_password->empty() ? portal_target(entry) : std::wstring{};
+    const auto old_network = previous && !previous->secret_id.empty() && previous->secret_id != entry.secret_id ? target(previous->secret_id) : std::wstring{};
     const auto old_portal = previous && !previous->portal_secret_id.empty() && previous->portal_secret_id != entry.portal_secret_id
-        ? target(previous->portal_secret_id) : std::wstring{};
+        ? portal_target(*previous) : std::wstring{};
     try {
-        if (new_network.empty()) {
+        if (new_network.empty() && !portal_only) {
             Credential saved;
             if (!read(*previous, saved) || saved.username != value.username)
                 throw std::runtime_error("Saved password not available");
-        } else CredentialStore(new_network).write(value);
+        } else if (!new_network.empty()) CredentialStore(new_network).write(value);
         if (!new_portal.empty()) {
             Credential saved_portal;
-            saved_portal.username = value.username;
+            saved_portal.username = entry.portal_username;
             saved_portal.password = *portal_password;
             CredentialStore(new_portal).write(saved_portal);
         }
@@ -262,18 +300,18 @@ void AccountStore::remove(AccountCatalog &catalog, std::string_view id) {
     const auto *previous = catalog.find(id);
     if (!previous)
         throw std::runtime_error("Account not found");
-    const auto old_target = target(previous->secret_id);
-    const auto old_portal = previous->portal_secret_id.empty() ? std::wstring{} : target(previous->portal_secret_id);
+    const auto old_target = previous->secret_id.empty() ? std::wstring{} : target(previous->secret_id);
+    const auto old_portal = previous->portal_secret_id.empty() ? std::wstring{} : portal_target(*previous);
     auto next = catalog;
     remove_account_entry(next, id);
     commit(next);
     catalog = std::move(next);
-    erase_after_commit(old_target);
+    if (!old_target.empty()) erase_after_commit(old_target);
     if (!old_portal.empty()) erase_after_commit(old_portal);
 }
 AccountRotation::AccountRotation(const AccountCatalog &catalog) {
     for (const auto &entry : catalog.entries)
-        order_.push_back(entry.id);
+        if (!entry.secret_id.empty()) order_.push_back(entry.id);
 }
 bool AccountRotation::failed(int worker_result) {
     if (finished())

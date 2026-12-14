@@ -160,6 +160,42 @@ int wmain() {
         store.save(catalog, a, unchanged);
         require(!store.read_portal(*store.load().find(a), portal) && vault_count(prefix) == before,
                 "Renaming an account must retire its previous portal password");
+        const auto network_id = catalog.find(a)->secret_id;
+        unchanged.password.clear();
+        store.save(catalog, a, unchanged, L"separate-password", L"portal-user");
+        loaded = store.load();
+        require(loaded.find(a)->secret_id == network_id && loaded.find(a)->portal_username == L"portal-user" &&
+                    store.read_portal(*loaded.find(a), portal) && portal.username == L"portal-user" &&
+                    portal.password == L"separate-password", "Portal login must survive reload independently");
+        wrong_owner = *loaded.find(a);
+        wrong_owner.id = b;
+        require(!store.read_portal(wrong_owner, portal), "Portal login scoped to a different row must fail");
+        unchanged.username = L"new-network-name";
+        unchanged.password = L"network-password";
+        store.save(catalog, a, unchanged);
+        require(store.read_portal(*store.load().find(a), portal) && portal.username == L"portal-user",
+                "Changing the network login must preserve an explicit portal binding");
+        unchanged.password.clear();
+        store.save(catalog, a, unchanged, std::wstring_view{});
+        require(vault_count(prefix) == before, "Unbinding must retire only the scoped portal credential");
+        Credential no_network;
+        const auto standalone = store.save(catalog, {}, no_network, L"portal-only-password", L"portal-only-user");
+        store.pin(catalog, standalone);
+        loaded = store.load();
+        require(loaded.entries.front().id == standalone && loaded.entries.front().secret_id.empty() &&
+                    loaded.first_account()->id != standalone && AccountRotation(loaded).current() != standalone &&
+                    store.read_portal(loaded.entries.front(), portal) && portal.username == L"portal-only-user",
+                "A portal-first row persists but cannot participate in network login");
+        rejects([&] { store.save(loaded, standalone, no_network, std::wstring_view{}); },
+                "Cannot remove the last binding without deleting the row");
+        Credential later;
+        later.username = L"later-network"; later.password = L"network-password";
+        store.save(loaded, standalone, later);
+        catalog = store.load();
+        require(catalog.first_account()->id == standalone && store.read_portal(*catalog.first_account(), portal) &&
+                    portal.username == L"portal-only-user", "Adding network login must preserve the original portal");
+        store.remove(catalog, standalone);
+        require(vault_count(prefix) == before, "Deleting the joined row retires both credentials");
         {
             std::ofstream blocked(directory / L"blocked");
             blocked << "test";

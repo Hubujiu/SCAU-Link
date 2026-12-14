@@ -1,5 +1,5 @@
 #include "desktop/service_query.hpp"
-#include <winrt/base.h>
+#include "desktop/json.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -27,7 +27,7 @@ struct Fixture {
     static HttpsResult response(std::wstring_view text, std::string cookie = {}) {
         HttpsResult result; result.state = TransportState::Complete;
         result.response.complete = true; result.response.status = 200;
-        result.response.body = winrt::to_string(text);
+        result.response.body = json::wide_to_utf8_strict(text).value();
         result.response.content_type = "text/html; charset=utf-8";
         result.response.session_cookie = std::move(cookie);
         return result;
@@ -106,7 +106,6 @@ struct Fixture {
 }
 int main() {
     try {
-        winrt::init_apartment(winrt::apartment_type::multi_threaded);
         {
             Fixture f;
             const auto view = f.prepare();
@@ -199,8 +198,6 @@ int main() {
                     "Cancellation before commit causes no mutation");
         }
         std::cout << "PASS: offline own-session identity/permission/form checks, device counts, single POST, read-only reconciliation, expiry and cancellation\n";
-        winrt::uninit_apartment(); return 0;
-    } catch (const winrt::hresult_error& e) {
-        std::cerr << "WinRT fixture error: " << std::hex << static_cast<unsigned>(e.code()) << '\n'; return 1;
-    } catch (const std::exception& e) { std::cerr << e.what() << '\n'; winrt::uninit_apartment(); return 1; }
+        return 0;
+    } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

@@ -1,5 +1,4 @@
 #include "desktop/platform.hpp"
-#include "desktop/spring.hpp"
 #include <shellapi.h>
 #include <cmath>
 #include <iostream>
@@ -9,30 +8,34 @@
 using namespace scau::desktop;
 void require(bool value,const char* why){if(!value)throw std::runtime_error(why);}
 int wmain(){try{
-    Spring a,b;a.enter(18);b.enter(18);double minimum=0;
-    for(int i=0;i<120;++i){a.step(1./60);minimum=std::min(minimum,a.value());}
-    for(int i=0;i<240;++i)b.step(1./120);
-    require(!a.active()&&!b.active(),"A settled spring must stop scheduling frames");
-    require(std::abs(a.value()-b.value())<.001,"Spring must not depend on frame rate");require(minimum<-.2,"Spring must have a damped overshoot");
-    a.enter(18);a.step(.04);const auto position=a.value(),velocity=a.velocity();a.move_to(6);
-    require(a.value()==position&&a.velocity()==velocity,"Retarget must preserve current position and velocity");
-    for(int i=0;i<150;++i)a.step(1./60);require(!a.active()&&std::abs(a.value()-6)<.01,"Interrupted transition must settle to new target");
-    a.enter(20);a.snap(0);require(!a.active(),"Reduced motion must have no active spring");
-    a.enter(0,240);b.enter(0,240);double previous=0;
-    for(int i=0;i<120;++i){a.step_critical(1./60);require(a.value()>=previous&&a.value()<=240,"Scroll spring must not rebound");previous=a.value();}
-    for(int i=0;i<240;++i)b.step_critical(1./120);
-    require(!a.active()&&!b.active()&&std::abs(a.value()-b.value())<.001,"Scroll spring must settle independently of frame rate");
     auto silent=startup_policy(true,true);require(!silent.show_window&&!silent.notify&&silent.auto_login,"Silent startup must login with no window or notification");
     silent=startup_policy(true,false);require(!silent.show_window&&!silent.notify&&!silent.auto_login,"Missing credentials cannot break silent startup");
     auto normal=startup_policy(false,true);require(normal.show_window&&normal.notify&&normal.auto_login,"Normal startup must auto login");
     wchar_t temp[MAX_PATH]{};GetTempPathW(MAX_PATH,temp);const auto log_dir=std::filesystem::path(temp)/(L"scau-link-log-test-"+std::to_wstring(GetCurrentProcessId()));std::filesystem::create_directories(log_dir);
     struct RemoveLog {std::filesystem::path path;~RemoveLog(){std::error_code e;std::filesystem::remove(path/L"settings.ini",e);std::filesystem::remove(path/L"desktop.jsonl",e);std::filesystem::remove(path,e);}} remove_log{log_dir};
-    Settings settings;settings.mode=ConnectionMode::Wireless8021x;
+    Settings settings = load_settings(log_dir);
+    require(!settings.daily_reconnect && settings.reconnect_minute == 360, "Default schedule should be off at 06:00");
+    DailyReconnect schedule;
+    auto tick = [&](WORD day, WORD hour, WORD minute) {
+        SYSTEMTIME now{2026, 12, 0, day, hour, minute};
+        return schedule.due(settings, now);
+    };
+    require(!tick(1,5,59) && !tick(1,6,0), "Disabled schedule must not fire");
+    settings.daily_reconnect = true;
+    require(!tick(1,7,0) && !tick(2,5,59) && tick(2,6,0) && !tick(2,6,0), "Run once at the selected local minute");
+    require(!tick(2,5,59) && !tick(2,6,0), "Clock rollback cannot repeat a reconnect");
+    require(!tick(3,5,58) && tick(3,8,17), "Resume after the scheduled time must catch up once");
+    settings.reconnect_minute = 0;
+    require(!tick(3,9,0) && tick(4,0,0), "Midnight reconnect");
+    settings.reconnect_minute = 23 * 60 + 59;
+    require(!tick(5,23,58) && tick(5,23,59), "Last minute of the local day");
+    settings.mode=ConnectionMode::Wireless8021x;
     require(startup_connection_modes(settings)==std::vector<ConnectionMode>{ConnectionMode::Wireless8021x},
         "Unconfigured startup must follow the last user-selected mode");
     settings.startup_modes={ConnectionMode::WirelessWeb,ConnectionMode::Wired,ConnectionMode::Wireless8021x};
     save_settings(log_dir,settings);
     auto loaded=load_settings(log_dir);
+    require(loaded.daily_reconnect && loaded.reconnect_minute == 1439, "Reconnect preferences must survive restart");
     require(loaded.startup_modes==settings.startup_modes && loaded.mode==settings.mode,
         "Ordered startup choices must persist independently of the last connection mode");
     for(auto invalid:{L"0,0",L"0,1,2,0",L"3",L"2,",L"1;2",L"0,,1",L"last,1"})

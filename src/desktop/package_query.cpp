@@ -5,8 +5,7 @@
 #include "connection_setup.hpp"
 #include <iphlpapi.h>
 #include <ws2tcpip.h>
-#include <winrt/Windows.Data.Json.h>
-#include <winrt/Windows.Foundation.Collections.h>
+#include "json.hpp"
 #include <algorithm>
 #include <cwctype>
 #include <limits>
@@ -21,15 +20,14 @@ std::wstring trim(std::wstring_view value) {
     while (!value.empty() && std::iswspace(value.back())) value.remove_suffix(1);
     return std::wstring(value);
 }
-std::wstring scalar(const winrt::Windows::Data::Json::IJsonValue& value) {
-    using winrt::Windows::Data::Json::JsonValueType;
-    if (!value) return {};
-    if (value.ValueType() == JsonValueType::String) return std::wstring(value.GetString());
-    if (value.ValueType() == JsonValueType::Number) return std::wstring(value.Stringify());
+std::wstring scalar(const json::Value& value) {
+    if (value.is_string() || value.is_number())
+        return json::utf8_to_wide_strict(value.text).value_or(std::wstring{});
     return {};
 }
-std::wstring string_field(const winrt::Windows::Data::Json::JsonObject& item, std::wstring_view name) {
-    return item.HasKey(name) ? scalar(item.GetNamedValue(name)) : std::wstring{};
+std::wstring string_field(const json::Value& item, std::string_view name) {
+    const auto* child = item.get(name);
+    return child ? scalar(*child) : std::wstring{};
 }
 std::wstring label_key(std::wstring_view text) {
     std::wstring key;
@@ -38,7 +36,6 @@ std::wstring label_key(std::wstring_view text) {
 }
 void set_label(PackageInfo& info, std::wstring_view label, std::wstring_view value) {
     const auto key = label_key(label);
-    // These are semantic display labels, not invented JSON schema aliases.
     if (key == L"余额" || key == L"账户余额" || key == L"账号余额" || key == L"剩余金额")
         info.balance = parse_money(value);
     else if (key == L"月费" || key == L"每月扣费" || key == L"月扣费" || key == L"套餐月费")
@@ -48,33 +45,27 @@ void set_label(PackageInfo& info, std::wstring_view label, std::wstring_view val
     else if (key == L"下次扣费时间" || key == L"下次扣费日期" || key == L"下次结算时间")
         info.next_charge = parse_billing_date(value);
 }
-void read_items(PackageInfo& info, const winrt::Windows::Data::Json::IJsonValue& value, unsigned depth) {
-    using namespace winrt::Windows::Data::Json;
-    if (!value || depth > 6) return;
-    if (value.ValueType() == JsonValueType::Array) {
-        const auto array = value.GetArray();
-        if (array.Size() > 128) return;
-        for (const auto& item : array) read_items(info, item, depth + 1);
-    } else if (value.ValueType() == JsonValueType::Object) {
-        const auto item = value.GetObject();
-        const auto label = string_field(item, L"displayName"), text = string_field(item, L"value");
+void read_items(PackageInfo& info, const json::Value& value, unsigned depth) {
+    if (depth > 6) return;
+    if (value.is_array()) {
+        if (value.array.size() > 128) return;
+        for (const auto& item : value.array) read_items(info, item, depth + 1);
+    } else if (value.is_object()) {
+        const auto label = string_field(value, "displayName"), text = string_field(value, "value");
         if (label.size() <= 80 && text.size() <= 128) set_label(info, label, text);
-        const auto id = string_field(item, L"id");
-        // Confirmed against the school's own response and its account-balance
-        // detail page. The ID alone is deliberately insufficient.
-        if (id == L"packageandfee" && string_field(item, L"type") == L"money" && label == L"套餐&余额")
+        const auto id = string_field(value, "id");
+        if (id == L"packageandfee" && string_field(value, "type") == L"money" && label == L"套餐&余额")
             info.balance = parse_money(text);
-        if (id == L"onlinedevice" && string_field(item, L"type") == L"deviceNum" && label == L"在线设备")
+        if (id == L"onlinedevice" && string_field(value, "type") == L"deviceNum" && label == L"在线设备")
             info.online_devices = parse_device_count(text);
         if (id == L"myPackage" || id == L"myFee" || id == L"packageandfee") {
-            JsonObject details{nullptr};
-            const auto raw = string_field(item, L"jsonValue");
-            if (!raw.empty() && raw.size() <= 65536 && JsonObject::TryParse(raw, details)) {
-                const auto name = string_field(details, L"packageName");
-                if (!name.empty() && name.size() <= 80) info.name = name;
-                // The original parser establishes packageName/desc, but does
-                // not establish balance/charge/expiry keys inside this object.
-                for (const auto& field : details) read_items(info, field.Value(), depth + 1);
+            const auto raw = value.string_field("jsonValue");
+            if (raw && !raw->empty() && raw->size() <= 65536) {
+                if (const auto details = json::parse(*raw); details && details->is_object()) {
+                    const auto name = string_field(*details, "packageName");
+                    if (!name.empty() && name.size() <= 80) info.name = name;
+                    for (const auto& [_, child] : details->object) read_items(info, child, depth + 1);
+                }
             }
         }
     }
@@ -106,39 +97,33 @@ std::optional<unsigned> legacy_rejection(std::wstring_view text) {
     }
     return code;
 }
-winrt::Windows::Data::Json::JsonArray summary_items(std::wstring_view text, PackageDiagnostics* diagnostics) {
-    using namespace winrt::Windows::Data::Json;
+std::optional<json::Value> summary_items(std::wstring_view text, PackageDiagnostics* diagnostics) {
     const auto result = [&](PackageSummaryResult value) { if (diagnostics) diagnostics->summary_result = value; };
     if (diagnostics) diagnostics->summary_items = 0;
-    if (text.size() > 524288) { result(PackageSummaryResult::TooLarge); return nullptr; }
+    if (text.size() > 524288) { result(PackageSummaryResult::TooLarge); return {}; }
     while (!text.empty() && (std::iswspace(text.front()) || text.front() == L'\ufeff')) text.remove_prefix(1);
     while (!text.empty() && std::iswspace(text.back())) text.remove_suffix(1);
-    if (text.empty()) { result(PackageSummaryResult::Empty); return nullptr; }
-    if (text.front() == L'<') { result(PackageSummaryResult::Html); return nullptr; }
+    if (text.empty()) { result(PackageSummaryResult::Empty); return {}; }
+    if (text.front() == L'<') { result(PackageSummaryResult::Html); return {}; }
     if (text.starts_with(L"ballInfo(") && (text.ends_with(L");") || text.ends_with(L")")))
         text = text.substr(9, text.size() - 9 - (text.ends_with(L");") ? 2u : 1u));
     result(PackageSummaryResult::InvalidJson);
-    try {
-        JsonObject root{nullptr};
-        // Own the string: a JSONP substring need not be NUL-terminated.
-        if (!JsonObject::TryParse(winrt::hstring{text}, root)) return nullptr;
-        result(PackageSummaryResult::MissingEnvelope);
-        if (!root.HasKey(L"getNewLoginInfo")) return nullptr;
-        const auto envelope = root.GetNamedValue(L"getNewLoginInfo");
-        result(PackageSummaryResult::InvalidEnvelope);
-        if (envelope.ValueType() != JsonValueType::Object) return nullptr;
-        const auto login = envelope.GetObject();
-        result(PackageSummaryResult::MissingItems);
-        if (!login.HasKey(L"ballInfo")) return nullptr;
-        const auto value = login.GetNamedValue(L"ballInfo");
-        result(PackageSummaryResult::InvalidItems);
-        if (value.ValueType() != JsonValueType::Array) return nullptr;
-        const auto items = value.GetArray();
-        if (diagnostics) diagnostics->summary_items = items.Size();
-        if (items.Size() > 128) { result(PackageSummaryResult::TooManyItems); return nullptr; }
-        result(items.Size() ? PackageSummaryResult::UnrecognizedItems : PackageSummaryResult::EmptyItems);
-        return items;
-    } catch (const winrt::hresult_error&) { return nullptr; }
+    auto root = json::parse(text);
+    if (!root || !root->is_object()) return {};
+    result(PackageSummaryResult::MissingEnvelope);
+    const auto* envelope = root->get("getNewLoginInfo");
+    if (!envelope) return {};
+    result(PackageSummaryResult::InvalidEnvelope);
+    if (!envelope->is_object()) return {};
+    result(PackageSummaryResult::MissingItems);
+    const auto* items = envelope->get("ballInfo");
+    if (!items) return {};
+    result(PackageSummaryResult::InvalidItems);
+    if (!items->is_array()) return {};
+    if (diagnostics) diagnostics->summary_items = static_cast<unsigned>(items->array.size());
+    if (items->array.size() > 128) { result(PackageSummaryResult::TooManyItems); return {}; }
+    result(!items->array.empty() ? PackageSummaryResult::UnrecognizedItems : PackageSummaryResult::EmptyItems);
+    return std::move(*const_cast<json::Value*>(items));
 }
 std::wstring adapter_ip(const std::array<unsigned char, 6>& mac) {
     // A fresh wireless installation has no wired connection.scau. Prefer the
@@ -302,7 +287,6 @@ std::wstring package_status_text(const PackageInfo& info) {
     return L"套餐查询：" + std::wstring(message) + L"（代码 " + std::to_wstring(code) + L"）";
 }
 PackageInfo parse_package_response(std::wstring_view text, PackageDiagnostics* diagnostics) {
-    using namespace winrt::Windows::Data::Json;
     PackageInfo info;
     info.state = PackageState::Unsupported;
     if (diagnostics) diagnostics->legacy_error_code.reset();
@@ -318,46 +302,39 @@ PackageInfo parse_package_response(std::wstring_view text, PackageDiagnostics* d
     }
     const auto items = summary_items(text, diagnostics);
     if (!items) return info;
-    try {
-        read_items(info, items, 0);
-        if (info.balance || info.monthly_fee || info.expires || info.next_charge || info.online_devices || !info.name.empty()) {
-            info.state = info.balance && package_fee(info)
-                             ? PackageState::Ready : PackageState::Partial;
-            if (diagnostics) diagnostics->summary_result = PackageSummaryResult::Parsed;
-        }
-    } catch (const winrt::hresult_error&) { return failed(PackageState::Unsupported); }
+    read_items(info, *items, 0);
+    if (info.balance || info.monthly_fee || info.expires || info.next_charge || info.online_devices || !info.name.empty()) {
+        info.state = info.balance && package_fee(info) ? PackageState::Ready : PackageState::Partial;
+        if (diagnostics) diagnostics->summary_result = PackageSummaryResult::Parsed;
+    }
     return info;
 }
 std::string package_detail_login_path(std::wstring_view text) {
-    using namespace winrt::Windows::Data::Json;
     const auto items = summary_items(text, nullptr);
     if (!items) return {};
-    try {
-        for (const auto& value : items) {
-            if (value.ValueType() != JsonValueType::Object) continue;
-            const auto item = value.GetObject();
-            if (string_field(item, L"id") != L"packageandfee") continue;
-            auto url = string_field(item, L"url"); Wipe url_wipe{url};
-            constexpr std::wstring_view prefix = L"selfserviceurl/module/scgroup/web/login_judge2.jsf?";
-            if (!url.starts_with(prefix) || url.size() > 1800) return {};
-            for (auto ch : url) if (ch < 33 || ch > 126 || ch == L'#' || ch == L'\\') return {};
-            std::map<std::wstring_view, std::wstring_view> parameters;
-            auto query = std::wstring_view(url).substr(prefix.size());
-            while (!query.empty()) {
-                const auto end = query.find(L'&');
-                const auto part = query.substr(0, end);
-                const auto equals = part.find(L'=');
-                if (equals == part.npos || !parameters.emplace(part.substr(0, equals), part.substr(equals + 1)).second) return {};
-                if (end == query.npos) break;
-                query.remove_prefix(end + 1);
-            }
-            if (parameters.size() != 6 || !parameters.contains(L"userid") || !parameters.contains(L"password") ||
-                !parameters.contains(L"userIp") || parameters[L"userid"].empty() || parameters[L"password"].empty() ||
-                parameters[L"callBack"] != L"su_business_detail" ||
-                parameters[L"channel"] != L"su" || parameters[L"index"] != L"1") return {};
-            return "/selfservice" + winrt::to_string(std::wstring_view(url).substr(std::wstring_view(L"selfserviceurl").size()));
+    for (const auto& item : items->array) {
+        if (!item.is_object() || string_field(item, "id") != L"packageandfee") continue;
+        auto url = string_field(item, "url"); Wipe url_wipe{url};
+        constexpr std::wstring_view prefix = L"selfserviceurl/module/scgroup/web/login_judge2.jsf?";
+        if (!url.starts_with(prefix) || url.size() > 1800) return {};
+        for (auto ch : url) if (ch < 33 || ch > 126 || ch == L'#' || ch == L'\\') return {};
+        std::map<std::wstring_view, std::wstring_view> parameters;
+        auto query = std::wstring_view(url).substr(prefix.size());
+        while (!query.empty()) {
+            const auto end = query.find(L'&');
+            const auto part = query.substr(0, end);
+            const auto equals = part.find(L'=');
+            if (equals == part.npos || !parameters.emplace(part.substr(0, equals), part.substr(equals + 1)).second) return {};
+            if (end == query.npos) break;
+            query.remove_prefix(end + 1);
         }
-    } catch (const winrt::hresult_error&) {}
+        if (parameters.size() != 6 || !parameters.contains(L"userid") || !parameters.contains(L"password") ||
+            !parameters.contains(L"userIp") || parameters[L"userid"].empty() || parameters[L"password"].empty() ||
+            parameters[L"callBack"] != L"su_business_detail" ||
+            parameters[L"channel"] != L"su" || parameters[L"index"] != L"1") return {};
+        const auto tail = json::wide_to_utf8_strict(std::wstring_view(url).substr(std::wstring_view(L"selfserviceurl").size()));
+        return tail ? "/selfservice" + *tail : std::string{};
+    }
     return {};
 }
 std::optional<std::size_t> choose_package_adapter(std::span<const ConnectionAdapter> adapters,

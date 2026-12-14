@@ -2,7 +2,6 @@
 #include "portal_auth.hpp"
 #include "platform.hpp"
 #include "campus_wifi.hpp"
-#include <openssl/bn.h>
 #include <iphlpapi.h>
 #include <winhttp.h>
 #include <ws2tcpip.h>
@@ -155,6 +154,142 @@ Request form_post(const Target& target,std::string_view method,std::string body)
     Request request(target.origin+"/eportal/InterFace.do?method="+std::string(method),"POST",std::move(body));
     request.expected_source_ip=target.user_ip;request.form=true;return request;
 }
+// Minimal big-integer modular exponentiation for raw textbook RSA (no OpenSSL dependency).
+struct BigUint {
+    std::vector<std::uint32_t> limbs; // little-endian base 2^32
+    ~BigUint() {
+        if (!limbs.empty()) SecureZeroMemory(limbs.data(), limbs.size() * sizeof(std::uint32_t));
+    }
+    BigUint() = default;
+    BigUint(const BigUint&) = default;
+    BigUint(BigUint&&) noexcept = default;
+    BigUint& operator=(const BigUint&) = default;
+    BigUint& operator=(BigUint&&) noexcept = default;
+    void trim() { while (!limbs.empty() && limbs.back() == 0) limbs.pop_back(); }
+    bool is_odd() const noexcept { return !limbs.empty() && (limbs[0] & 1u) != 0; }
+    std::size_t bit_length() const noexcept {
+        if (limbs.empty()) return 0;
+        std::uint32_t top = limbs.back();
+        std::size_t bits = (limbs.size() - 1) * 32;
+        while (top) { top >>= 1; ++bits; }
+        return bits;
+    }
+    bool test_bit(std::size_t bit) const noexcept {
+        const auto w = bit / 32;
+        return w < limbs.size() && ((limbs[w] >> (bit % 32)) & 1u) != 0;
+    }
+    static int cmp(const BigUint& a, const BigUint& b) noexcept {
+        if (a.limbs.size() != b.limbs.size()) return a.limbs.size() < b.limbs.size() ? -1 : 1;
+        for (std::size_t i = a.limbs.size(); i-- > 0;)
+            if (a.limbs[i] != b.limbs[i]) return a.limbs[i] < b.limbs[i] ? -1 : 1;
+        return 0;
+    }
+    static BigUint from_bytes_be(const unsigned char* data, std::size_t len) {
+        BigUint r;
+        r.limbs.assign((len + 3) / 4, 0);
+        for (std::size_t i = 0; i < len; ++i) {
+            const std::size_t pos = len - 1 - i;
+            r.limbs[pos / 4] |= std::uint32_t(data[i]) << ((pos % 4) * 8);
+        }
+        r.trim();
+        return r;
+    }
+    static std::optional<BigUint> from_hex(std::string_view hex) {
+        std::vector<unsigned char> bytes;
+        bytes.reserve((hex.size() + 1) / 2);
+        std::size_t i = 0;
+        auto nibble = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        if (hex.size() % 2) {
+            const int hi = nibble(hex[i++]);
+            if (hi < 0) return {};
+            bytes.push_back(static_cast<unsigned char>(hi));
+        }
+        for (; i < hex.size(); i += 2) {
+            const int hi = nibble(hex[i]), lo = nibble(hex[i + 1]);
+            if (hi < 0 || lo < 0) return {};
+            bytes.push_back(static_cast<unsigned char>((hi << 4) | lo));
+        }
+        return from_bytes_be(bytes.data(), bytes.size());
+    }
+    std::string to_hex_lower() const {
+        if (limbs.empty()) return "0";
+        constexpr char digits[] = "0123456789abcdef";
+        std::string out;
+        out.reserve(limbs.size() * 8);
+        for (std::size_t i = limbs.size(); i-- > 0;) {
+            const std::uint32_t w = limbs[i];
+            for (int shift = 28; shift >= 0; shift -= 4) {
+                const char ch = digits[(w >> shift) & 15u];
+                if (!out.empty() || ch != '0') out += ch;
+            }
+        }
+        return out.empty() ? std::string("0") : out;
+    }
+    static BigUint mul(const BigUint& a, const BigUint& b) {
+        BigUint r;
+        if (a.limbs.empty() || b.limbs.empty()) return r;
+        r.limbs.assign(a.limbs.size() + b.limbs.size(), 0);
+        for (std::size_t i = 0; i < a.limbs.size(); ++i) {
+            std::uint64_t carry = 0;
+            for (std::size_t j = 0; j < b.limbs.size(); ++j) {
+                const std::uint64_t cur = std::uint64_t(a.limbs[i]) * b.limbs[j] + r.limbs[i + j] + carry;
+                r.limbs[i + j] = static_cast<std::uint32_t>(cur);
+                carry = cur >> 32;
+            }
+            r.limbs[i + b.limbs.size()] = static_cast<std::uint32_t>(carry);
+        }
+        r.trim();
+        return r;
+    }
+    static void sub_in_place(BigUint& a, const BigUint& b) {
+        std::uint64_t borrow = 0;
+        for (std::size_t i = 0; i < a.limbs.size(); ++i) {
+            const std::uint64_t rhs = (i < b.limbs.size() ? std::uint64_t(b.limbs[i]) : 0ULL) + borrow;
+            if (a.limbs[i] >= rhs) {
+                a.limbs[i] = static_cast<std::uint32_t>(a.limbs[i] - rhs);
+                borrow = 0;
+            } else {
+                a.limbs[i] = static_cast<std::uint32_t>((1ULL << 32) + a.limbs[i] - rhs);
+                borrow = 1;
+            }
+        }
+        a.trim();
+    }
+    static BigUint mod(const BigUint& dividend, const BigUint& modulus) {
+        if (cmp(dividend, modulus) < 0) return dividend;
+        BigUint rem;
+        const std::size_t nbits = dividend.bit_length();
+        for (std::size_t bit = nbits; bit-- > 0;) {
+            // rem = (rem << 1) | bit
+            std::uint32_t carry = dividend.test_bit(bit) ? 1u : 0u;
+            for (auto& w : rem.limbs) {
+                const std::uint32_t next = w >> 31;
+                w = (w << 1) | carry;
+                carry = next;
+            }
+            if (carry) rem.limbs.push_back(carry);
+            if (cmp(rem, modulus) >= 0) sub_in_place(rem, modulus);
+        }
+        return rem;
+    }
+    static BigUint mod_exp(BigUint base, const BigUint& exp, const BigUint& modulus) {
+        BigUint result;
+        result.limbs.push_back(1);
+        base = mod(base, modulus);
+        const std::size_t bits = exp.bit_length();
+        for (std::size_t i = 0; i < bits; ++i) {
+            if (exp.test_bit(i)) result = mod(mul(result, base), modulus);
+            if (i + 1 < bits) base = mod(mul(base, base), modulus);
+        }
+        return result;
+    }
+};
+
 std::optional<std::string> rsa_password(std::string_view password,const Target& target) {
     if(target.public_exponent.empty() || target.public_exponent.size()>8 ||
         !std::all_of(target.public_exponent.begin(),target.public_exponent.end(),[](unsigned char c){return std::isxdigit(c)!=0;}) || target.public_modulus.size()<128 ||
@@ -166,29 +301,19 @@ std::optional<std::string> rsa_password(std::string_view password,const Target& 
         if(end==std::string::npos)break;at=end+1;
     }
     if(mac.empty() || mac.size()>64 || !std::all_of(mac.begin(),mac.end(),[](unsigned char c){return std::isxdigit(c)!=0||c==':'||c=='-'||c=='%';}))return {};
-    // The deployed school's JS appends >MAC, reverses bytes, uses little-endian
-    // 16-bit limbs and raw RSA with zero padding, then emits 4-digit hex limbs.
-    // Never substitute PKCS#1 padding or silently send plaintext on encryption failure.
     std::string plain(password);plain+='>';plain+=mac;Wipe plain_wipe{plain};
     if(std::any_of(plain.begin(),plain.end(),[](unsigned char c){return c>=128;}))return {};
     std::reverse(plain.begin(),plain.end());
-    BIGNUM *modulus=nullptr,*exponent=nullptr;
-    const auto mod=target.public_modulus,exp=target.public_exponent;
-    if(!BN_hex2bn(&modulus,mod.c_str()) || !BN_hex2bn(&exponent,exp.c_str())){BN_free(modulus);BN_free(exponent);return {};}
-    std::unique_ptr<BIGNUM,decltype(&BN_free)> m(modulus,BN_free),e(exponent,BN_free);
-    std::unique_ptr<BN_CTX,decltype(&BN_CTX_free)> context(BN_CTX_new(),BN_CTX_free);
-    if(!context || !BN_is_odd(m.get()) || !BN_is_odd(e.get()) || BN_num_bits(e.get())<2 || BN_cmp(e.get(),m.get())>=0)return {};
-    const std::size_t chunk=(std::size_t(BN_num_bits(m.get()))+15)/16*2-2;
+    const auto m = BigUint::from_hex(target.public_modulus), e = BigUint::from_hex(target.public_exponent);
+    if(!m || !e || !m->is_odd() || !e->is_odd() || e->bit_length()<2 || BigUint::cmp(*e,*m)>=0)return {};
+    const std::size_t chunk=(m->bit_length()+15)/16*2-2;
     if(!chunk || plain.size()>chunk*4)return {};
     std::string encrypted;
     for(std::size_t at=0;at<plain.size();at+=chunk) {
         auto block=plain.substr(at,chunk);Wipe block_wipe{block};std::reverse(block.begin(),block.end());
-        std::unique_ptr<BIGNUM,decltype(&BN_clear_free)> input(BN_bin2bn(reinterpret_cast<const unsigned char*>(block.data()),int(block.size()),nullptr),BN_clear_free);
-        std::unique_ptr<BIGNUM,decltype(&BN_clear_free)> output(BN_new(),BN_clear_free);
-        if(!input || !output || !BN_mod_exp(output.get(),input.get(),e.get(),m.get(),context.get()))return {};
-        char* raw=BN_bn2hex(output.get());if(!raw)return {};
-        std::string hex(raw);OPENSSL_free(raw);
-        for(auto& c:hex)if(c>='A'&&c<='F')c+=32;
+        auto input=BigUint::from_bytes_be(reinterpret_cast<const unsigned char*>(block.data()),block.size());
+        auto output=BigUint::mod_exp(std::move(input),*e,*m);
+        std::string hex=output.to_hex_lower();
         hex.insert(0,(4-hex.size()%4)%4,'0');if(!encrypted.empty())encrypted+=' ';encrypted+=hex;
     }
     return encrypted;

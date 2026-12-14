@@ -1,0 +1,22 @@
+[package]
+name = "scau-nsh"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "GPL-3.0-only"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+nsh-core = { git = "https://github.com/longbridge/nsh.git", rev = "24aaed6cad66d4456cbaae5145694dd9c1aafae0" }
+nsh-base = { git = "https://github.com/longbridge/nsh.git", rev = "24aaed6cad66d4456cbaae5145694dd9c1aafae0", default-features = false }
+nsh-platform-windows = { git = "https://github.com/longbridge/nsh.git", rev = "24aaed6cad66d4456cbaae5145694dd9c1aafae0", default-features = false, features = ["svg"] }
+tokio = { version = "1", features = ["sync"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

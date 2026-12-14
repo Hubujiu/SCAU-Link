@@ -9,6 +9,8 @@ struct AccountInfo {
     std::string id, secret_id;
     std::wstring username;
     std::string portal_secret_id;
+    std::wstring portal_username;
+    bool scoped_portal = false;
 };
 struct AccountCatalog {
     std::vector<AccountInfo> entries;
@@ -29,6 +31,7 @@ class AccountStore {
     std::filesystem::path directory_;
     std::wstring prefix_, legacy_;
     std::wstring target(std::string_view secret) const;
+    std::wstring portal_target(const AccountInfo &entry) const;
     void commit(const AccountCatalog &catalog) const;
 
   public:
@@ -38,10 +41,10 @@ class AccountStore {
     AccountCatalog load();
     bool read(const AccountInfo &entry, Credential &value) const;
     bool read_portal(const AccountInfo &entry, Credential &value) const;
-    // An absent edit keeps the portal password for the same username. An empty
-    // edit removes it. Both Windows credentials are bound to the catalog username.
+    // Explicit portal logins are scoped to the stable row ID. Legacy passwords
+    // without a portal username remain tied to the network username.
     std::string save(AccountCatalog &catalog, std::string_view id, const Credential &value,
-                     std::optional<std::wstring_view> portal_password = {});
+                     std::optional<std::wstring_view> portal_password = {}, std::wstring_view portal_username = {});
     void pin(AccountCatalog &catalog, std::string_view id);
     void reorder(AccountCatalog &catalog, const std::vector<std::string> &ids);
     void remove(AccountCatalog &catalog, std::string_view id);
