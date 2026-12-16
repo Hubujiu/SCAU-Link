@@ -141,8 +141,9 @@ struct NativeLog {
 pub enum Event {
     Accounts(Vec<Account>, String, bool, String),
     Notice(String),
+    PortalTest(bool),
     Portal(String),
-    Campus(String, String, u32),
+    Campus(String, String, u32, bool),
     Update(String, u32),
     Adapter(String),
     Preferences(u32),
@@ -323,9 +324,10 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const NativeEvent) {
         6 => Event::Accounts(accounts(), text(event.message), event.success, id()),
         7 => Event::Notice(text(event.message)),
         8 => Event::Portal(text(event.message)),
-        9 => Event::Campus(id(), text(event.message), event.flags),
+        9 => Event::Campus(id(), text(event.message), event.flags, event.success),
         10 => Event::Update(text(event.message), event.flags),
         11 => Event::Adapter(text(event.adapter)),
+        12 => Event::PortalTest(event.success),
         _ => return,
     };
     let _ = sender.send(copied);

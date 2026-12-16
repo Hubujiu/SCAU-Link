@@ -1,11 +1,23 @@
 use super::*;
 use home::{Icon, icon, reactive_icon, styled_select};
 
-fn field(name: &'static str, value: Signal<String>) -> impl IntoElement {
+fn spinner(size: f32) -> impl IntoElement {
+    let angle = animated_value(0.);
+    let spin = Animation::timing(&angle, 360., Timing::new(850., Easing::Linear)).looped(None);
+    let _ = spin.start();
+    cleanup(move || spin.stop());
+    svg(ImageSrc::svg_markup(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 3a9 9 0 1 1-9 9"/></svg>"#))
+        .w(px(size)).h(px(size)).text_color(rgb(GREEN)).bind_rotate(&angle)
+}
+
+fn field(name: &'static str, value: Signal<String>, test: Signal<PortalTest>) -> impl IntoElement {
     view().gap_1().child(label(name, 13., MUTED)).child(
         nsh_core::element::input()
             .value(move || value.get())
-            .on_change(move |text: &str| value.set(text.to_owned()))
+            .on_change(move |text: &str| {
+                test.set(PortalTest::Idle);
+                value.set(text.to_owned());
+            })
             .h(px(40.))
             .px_3()
             .bg(rgb(0xffffff))
@@ -51,6 +63,7 @@ fn editor(ui: &Ui) -> impl IntoElement + use<> {
     let edit = ui.editor;
     let selection = signal(None::<Binding>);
     let origin = signal((0f32, 0f32));
+    let transitions = [animated_value(0.), animated_value(0.)];
     let model = ui.clone();
     let mut menu = view().w_full().max_w(px(496.)).gap_3();
     for (kind, hint) in [
@@ -69,12 +82,13 @@ fn editor(ui: &Ui) -> impl IntoElement + use<> {
         };
         let bound = move || !name().is_empty();
         let anchor = element_ref();
+        let progress = transitions[kind as usize];
         menu = menu.child(
             nsh_base::button()
                 .accessibility_label(kind.title())
                 .cursor_pointer()
                 .element_ref(&anchor)
-                .opacity(move || if selection.get() == Some(kind) { 0f32 } else { 1f32 })
+                .bind_opacity(&progress.interpolate(&[0., 0.12], &[1., 0.]))
                 .flex_row()
                 .items_center()
                 .gap_4()
@@ -161,10 +175,12 @@ fn editor(ui: &Ui) -> impl IntoElement + use<> {
         .child(when(
             move || selection.get().is_some(),
             move || {
+                let kind = selection.get().unwrap();
                 binding_form(
                     &model,
                     &edit.get().unwrap_or_default(),
-                    selection.get().unwrap(),
+                    kind,
+                    transitions[kind as usize],
                     origin.get(),
                     selection,
                 )
@@ -177,6 +193,7 @@ fn binding_form(
     ui: &Ui,
     item: &Account,
     kind: Binding,
+    progress: AnimatedValue,
     origin: (f32, f32),
     selection: Signal<Option<Binding>>,
 ) -> impl IntoElement + use<> {
@@ -184,6 +201,8 @@ fn binding_form(
     let notice = ui.notice;
     let edit = ui.editor;
     let saving = ui.binding_save;
+    let test = ui.portal_test;
+    test.set(PortalTest::Idle);
     let closing = signal(false);
     let id = item.id.clone();
     let original = if portal {
@@ -209,12 +228,10 @@ fn binding_form(
         });
     }
 
-    let progress = animated_value(0.);
-    let spring = nsh_core::element::Spring::new(340.).damping_ratio(0.9);
     spawn(async move {
         next_frame().await;
         if !closing.get() {
-            let _ = progress.spring(1., spring);
+            let _ = progress.timing(1., 230., Easing::EaseOut);
         }
     });
     let close = move || {
@@ -224,7 +241,7 @@ fn binding_form(
         closing.set(true);
         visible.set(false);
         notice.set(String::new());
-        let done = progress.spring(0., nsh_core::element::Spring::new(420.).damping_ratio(0.95));
+        let done = progress.timing(0., 190., Easing::EaseInOut);
         spawn(async move {
             done.await;
             if let BindingSave::Saved(account) = saving.get() {
@@ -239,13 +256,18 @@ fn binding_form(
             untracked(close);
         }
     });
-    let enabled = move || !loading.get() && !closing.get() && saving.get() == BindingSave::Idle;
+    let enabled = move || {
+        !loading.get()
+            && !closing.get()
+            && saving.get() == BindingSave::Idle
+            && test.get() != PortalTest::Pending
+    };
     let (width, height) = current_window_size();
     let panel_h = if portal { 398. } else { 354. };
     let mut form = view()
         .gap_4()
         .bind_opacity(&progress.interpolate(&[0., 0.42, 1.], &[0., 0., 1.]))
-        .child(field("账号", name))
+        .child(field("账号", name, test))
         .child(
             view().gap_1().child(label("密码", 13., MUTED)).child(
                 view()
@@ -264,6 +286,7 @@ fn binding_form(
                             .masked(move || !visible.get())
                             .on_change(move |value: &str| {
                                 if !loading.get() {
+                                    test.set(PortalTest::Idle);
                                     pass.set(value.to_owned())
                                 }
                             })
@@ -287,7 +310,13 @@ fn binding_form(
                             .hover(|s| s.bg(rgb(SIDEBAR)))
                             .on_press(move || visible.set(!visible.get()))
                             .child(reactive_icon(
-                                move || if visible.get() { Icon::EyeOff } else { Icon::Eye },
+                                move || {
+                                    if visible.get() {
+                                        Icon::Eye
+                                    } else {
+                                        Icon::EyeOff
+                                    }
+                                },
                                 18.,
                                 || MUTED,
                             )),
@@ -296,7 +325,12 @@ fn binding_form(
         );
     let backend = ui.backend.clone();
     let key = id.clone();
-    let submit = move |command| {
+    form = form.child(button("保存", enabled, true, move || {
+        let command = if portal {
+            Command::SavePortal
+        } else {
+            Command::Save
+        };
         let user = name.get().trim().to_owned();
         if user.is_empty() || pass.with(String::is_empty) {
             notice.set("请输入账号和密码".into());
@@ -305,22 +339,56 @@ fn binding_form(
         notice.set("处理中…".into());
         if !pass.with(|v| backend.submit(command, 0, &key, [&user, v])) {
             notice.set("操作失败".into());
-        } else if matches!(command, Command::Save | Command::SavePortal) {
+        } else {
             saving.set(BindingSave::Pending);
         }
-    };
-    let save = submit.clone();
-    form = form.child(button("保存", enabled, true, move || {
-        save(if portal { Command::SavePortal } else { Command::Save })
     }));
     if portal {
+        let host = ui.backend.clone();
+        let account = id.clone();
+        let caption = move || match test.get() {
+            PortalTest::Idle => "测试门户密码",
+            PortalTest::Pending => "测试中",
+            PortalTest::Passed => "测试成功",
+            PortalTest::Failed => "失败",
+        };
         let mut actions = view()
             .flex_row()
             .gap_2()
             .justify_between()
-            .child(button("测试门户密码", enabled, false, move || {
-                submit(Command::Test)
-            }));
+            .child(button_content(
+                view()
+                    .w(px(84.))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(when(
+                        move || test.get() == PortalTest::Pending,
+                        || spinner(16.),
+                    ))
+                    .child(text(caption).text_size(px(14.)).text_color(move || {
+                        rgb(match test.get() {
+                            PortalTest::Passed => GREEN,
+                            PortalTest::Failed => 0xb43d32,
+                            _ => INK,
+                        })
+                    })),
+                enabled,
+                false,
+                move || {
+                    notice.set(String::new());
+                    let user = name.get().trim().to_owned();
+                    test.set(PortalTest::Pending);
+                    if user.is_empty()
+                        || !pass.with(|v| {
+                            !v.is_empty() && host.submit(Command::Test, 0, &account, [&user, v])
+                        })
+                    {
+                        test.set(PortalTest::Failed);
+                    }
+                },
+            ));
         if bound && !item.name.is_empty() {
             let confirm = signal(false);
             let backend = ui.backend.clone();
@@ -363,6 +431,7 @@ fn binding_form(
                 .w_full()
                 .max_w(px(496.))
                 .h(px(panel_h))
+                .bind_opacity(&progress.interpolate(&[0., 0.15], &[0., 1.]))
                 .p_6()
                 .gap_4()
                 .bind_translate_x(&progress.interpolate(&[0., 1.], &[dx, 0.]))
@@ -386,7 +455,10 @@ fn binding_form(
                         .flex_row()
                         .items_center()
                         .gap_3()
-                        .bind_translate_y(&progress.interpolate(&[0., 1.], &[panel_h / 2. - 45., 0.]))
+                        .bind_translate_y(
+                            &progress.interpolate(&[0., 1.], &[panel_h / 2. - 45., 0.]),
+                        )
+                        .bind_opacity(&progress.interpolate(&[0.08, 0.23], &[0., 1.]))
                         .child(kind.badge())
                         .child(
                             text(kind.title())
@@ -437,6 +509,7 @@ struct LiftedAccount {
     x: nsh_core::element::AnimatedValue,
     y: nsh_core::element::AnimatedValue,
     scale: nsh_core::element::AnimatedValue,
+    emphasis: nsh_core::element::AnimatedValue,
 }
 
 const ACCOUNT_GAP: f32 = 12.;
@@ -490,10 +563,7 @@ impl AccountDrag {
         };
         for (i, slot) in self.slots.iter().enumerate() {
             if shift(i, self.to) != shift(i, to) {
-                let _ = slot.shift.spring(
-                    shift(i, to),
-                    nsh_core::element::Spring::new(245.).damping_ratio(0.82),
-                );
+                let _ = slot.shift.timing(shift(i, to), 165., Easing::EaseOut);
             }
         }
         self.to = to;
@@ -742,10 +812,20 @@ pub(super) fn accounts_page(ui: &Ui) -> impl IntoElement + use<> {
                     .bind_scale(&row.scale)
                     .rounded(px(10.))
                     .border_1()
-                    .border_color(rgb(GREEN))
+                    .border_color(rgb(LINE))
                     .bg(rgb(0xffffff))
                     .p_3()
-                    .shadow_lg()
+                    .child(
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(rgb(GREEN))
+                            .bg(rgb(0xffffff))
+                            .shadow_lg()
+                            .bind_opacity(&row.emphasis),
+                    )
                     .child(account_content(&overlay, row.item))
                     .into_element()
             },
@@ -889,6 +969,164 @@ fn delete_dialog(ui: &Ui, account: Account, open: Signal<bool>) -> impl IntoElem
         )
 }
 
+fn request_campus(
+    host: &Backend,
+    campus: Signal<Option<(String, Campus)>>,
+    id: String,
+    action: u32,
+) {
+    let command = if action == 0 {
+        Command::Prepare
+    } else {
+        Command::Apply
+    };
+    campus.set(Some((id.clone(), Campus::Loading)));
+    if !host.submit(command, action, &id, [""; 2]) {
+        campus.set(Some((id, Campus::Error("请重新查询服务".into()))));
+    }
+}
+
+fn campus_dialog(ui: &Ui, id: String) -> impl IntoElement + use<> {
+    let campus = ui.campus;
+    let host = ui.backend.clone();
+    let close = move || campus.set(None);
+    let state = move || campus.get().map(|(_, s)| s);
+    let running = move || matches!(state(), Some(Campus::Ready { running: true, .. }));
+    let actionable = move || {
+        matches!(
+            state(),
+            Some(Campus::Ready {
+                actionable: true,
+                ..
+            })
+        )
+    };
+    let retry = host.clone();
+    let key = id.clone();
+    let panel = view()
+        .w(px(320.))
+        .min_h(px(240.))
+        .p_6()
+        .rounded(px(16.))
+        .bg(rgb(0xffffff))
+        .shadow_lg()
+        .items_center()
+        .justify_center()
+        .child(
+            nsh_base::button()
+                .absolute()
+                .top_3()
+                .right_3()
+                .accessibility_label("关闭")
+                .cursor_pointer()
+                .w(px(32.))
+                .h(px(32.))
+                .rounded(px(8.))
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(rgb(SIDEBAR)))
+                .on_press(close)
+                .child(icon(Icon::X, 18., MUTED)),
+        )
+        .child(when(
+            move || state() == Some(Campus::Loading),
+            || spinner(46.),
+        ))
+        .child(when(
+            move || matches!(state(), Some(Campus::Ready { .. })),
+            move || {
+                let host = host.clone();
+                let id = id.clone();
+                let tint = move || rgb(if running() { GREEN } else { 0xbd4138 });
+                view()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        nsh_base::button()
+                            .accessibility_label(move || {
+                                Some(SharedString::from(if !actionable() {
+                                    "重新查询"
+                                } else if running() {
+                                    "暂停校园网"
+                                } else {
+                                    "恢复校园网"
+                                }))
+                            })
+                            .cursor_pointer()
+                            .w(px(100.))
+                            .h(px(100.))
+                            .rounded(px(50.))
+                            .items_center()
+                            .justify_center()
+                            .bg(tint)
+                            .hover(|s| s.opacity(0.9))
+                            .active(|s| s.opacity(0.75))
+                            .focus_visible(|s| s.border_2().border_color(rgb(INK)))
+                            .on_press(move || {
+                                let action = match state() {
+                                    Some(Campus::Ready {
+                                        actionable: false, ..
+                                    }) => 0,
+                                    Some(Campus::Ready { running: true, .. }) => 1,
+                                    Some(Campus::Ready { running: false, .. }) => 2,
+                                    _ => return,
+                                };
+                                request_campus(&host, campus, id.clone(), action);
+                            })
+                            .child(icon(Icon::Power, 50., 0xffffff)),
+                    )
+                    .child(
+                        text(move || if running() { "运行中" } else { "已停止" })
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tint),
+                    )
+                    .child(when(
+                        move || !actionable(),
+                        || label("暂不可切换，点击重新查询", 13., MUTED),
+                    ))
+            },
+        ))
+        .child(when(
+            move || matches!(state(), Some(Campus::Error(_))),
+            move || {
+                let retry = retry.clone();
+                let key = key.clone();
+                view()
+                    .items_center()
+                    .gap_3()
+                    .child(label(
+                        move || match state() {
+                            Some(Campus::Error(msg)) => msg,
+                            _ => String::new(),
+                        },
+                        14.,
+                        INK,
+                    ))
+                    .child(button("重新查询", true, false, move || {
+                        request_campus(&retry, campus, key.clone(), 0)
+                    }))
+            },
+        ));
+    nsh_base::dialog()
+        .animation(nsh_core::element::ModalAnimation::Fade)
+        .on_cancel(close)
+        .child(
+            view()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x10291d55))
+                        .on_press(close),
+                )
+                .child(panel),
+        )
+}
+
 fn account_row(
     rows: &Ui,
     item: ReadSignal<Account>,
@@ -902,56 +1140,16 @@ fn account_row(
     let edit = rows.editor;
     let shift = animated_value(0.);
     let drag = signal(None::<AccountDrag>);
-    let id = item.get().id;
     let x = animated_value(0.);
     let y = animated_value(0.);
     let lift = animated_value(1.);
+    let emphasis = animated_value(1.);
     let dragging = signal(false);
     let model = rows.clone();
     let remove = signal(false);
-    let apply = signal(false);
     let campus = rows.campus;
-    let key = id.clone();
-    let backend = rows.backend.clone();
     let dialog_model = rows.clone();
-    let body = view().gap_3().pt_3().child(when(
-        move || campus.with(|v| v.0 == key),
-        move || {
-            let host = backend.clone();
-            let account = id.clone();
-            view()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(label(move || campus.get().1, 14., INK))
-                .child(button(
-                    move || {
-                        format!(
-                            "{}{}",
-                            if apply.get() { "确认" } else { "" },
-                            match campus.get().2 {
-                                1 => "暂停服务",
-                                2 => "恢复服务",
-                                _ => "不可操作",
-                            }
-                        )
-                    },
-                    move || campus.get().2 != 0,
-                    false,
-                    move || {
-                        if !apply.get() {
-                            apply.set(true);
-                            return;
-                        }
-                        apply.set(false);
-                        if !host.submit(Command::Apply, campus.get().2, &account, [""; 2]) {
-                            notice.set("请重新查询服务".into());
-                        }
-                        campus.set(Default::default());
-                    },
-                ))
-        },
-    ));
+    let campus_model = rows.clone();
     let menu_open = signal(false);
     let flash = signal(false);
     let last_left = signal(None::<(Instant, f32, f32)>);
@@ -977,6 +1175,9 @@ fn account_row(
                 last_left.set(Some((Instant::now(), px_x, px_y)));
             } else {
                 last_left.set(None);
+            }
+            if dragging.get() {
+                return;
             }
             flash.set(true);
             set_timeout(Duration::from_millis(320), move || flash.set(false));
@@ -1007,12 +1208,14 @@ fn account_row(
                 x,
                 y,
                 scale: lift,
+                emphasis,
             }));
             drag.set(Some(AccountDrag {
                 slots,
                 from,
                 to: from,
             }));
+            emphasis.set(1.);
             dragging.set(true);
             let _ = lift.spring(1.018, nsh_core::element::Spring::new(180.));
             spawn(async move {
@@ -1037,19 +1240,19 @@ fn account_row(
             } else {
                 e.translation.y.0
             });
-            let spring = nsh_core::element::Spring::new(280.).damping_ratio(0.82);
-            let scale_end = lift.spring(1., spring);
-            let x_end = x.spring(0., spring);
-            let y_end = y.spring(state.offset(state.to), spring);
+            // Finish the shadow and position together, without waiting for a spring tail.
+            let duration = 185.;
+            let _ = lift.timing(1., duration, Easing::EaseOut);
+            let _ = x.timing(0., duration, Easing::EaseOut);
+            let _ = y.timing(state.offset(state.to), duration, Easing::EaseOut);
+            let done = emphasis.timing(0., duration, Easing::Linear);
             if state.to != state.from {
                 model
                     .backend
                     .submit(Command::MoveTo, state.to as u32, &item.get().id, [""; 2]);
             }
             spawn(async move {
-                y_end.await;
-                x_end.await;
-                scale_end.await;
+                done.await;
                 for slot in state.slots {
                     slot.shift.set(0.);
                 }
@@ -1104,14 +1307,12 @@ fn account_row(
                     .child(label(caption, 14., text_color))
                     .on_select(move || {
                         remove.set(false);
-                        apply.set(false);
                         notice.set(String::new());
                         campus.set(Default::default());
                         match caption {
                             "管理" => edit.set(Some(item.get())),
                             "校园网" => {
-                                notice.set("查询中…".into());
-                                host.submit(Command::Prepare, 0, &item.get().id, [""; 2]);
+                                request_campus(&host, campus, item.get().id, 0);
                             }
                             "删除" => remove.set(true),
                             "置顶" => {
@@ -1146,12 +1347,10 @@ fn account_row(
             move || remove.get(),
             move || delete_dialog(&dialog_model, item.get(), remove),
         ))
-        .child(
-            nsh_base::collapsible()
-                .open(move || campus.with(|v| v.0 == item.get().id))
-                .reveal(true)
-                .content(body),
-        )
+        .child(when(
+            move || campus.with(|state| matches!(state, Some((key, _)) if *key == item.get().id)),
+            move || campus_dialog(&campus_model, item.get().id),
+        ))
 }
 
 fn account_metric(

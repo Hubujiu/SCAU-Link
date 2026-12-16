@@ -26,7 +26,8 @@ enum class Notification : std::uint32_t {
     Portal,
     Campus,
     Update,
-    Adapter
+    Adapter,
+    PortalTest
 };
 
 enum class Command : std::uint32_t {
@@ -176,7 +177,16 @@ void forward_event(void *context, Listener listener, const Event &event) {
         break;
     case EventKind::Campus:
         output.kind = unsigned(Notification::Campus);
-        output.flags = event.campus.can_pause ? 1 : event.campus.can_resume ? 2 : 0;
+        // A confirmed state can be displayed even without a fresh one-use ticket.
+        output.flags = 0;
+        output.success = false;
+        if (event.campus.error == CampusError::None &&
+            (event.campus_outcome == CampusOutcome::None || event.campus_outcome == CampusOutcome::Success)) {
+            output.flags = event.campus.state == CampusState::Normal ? 1 :
+                           event.campus.state == CampusState::Paused ? 2 : 0;
+            output.success = !event.campus_ticket.empty() &&
+                (output.flags == 1 ? event.campus.can_pause : event.campus.can_resume);
+        }
         message = event.campus.error == CampusError::None ? campus_state_text(event.campus.state)
                                                           : campus_error_text(event.campus.error);
         if (event.campus_outcome == CampusOutcome::Unknown) message = L"结果未知，请重新查询";
@@ -187,7 +197,7 @@ void forward_event(void *context, Listener listener, const Event &event) {
         output.kind = unsigned(Notification::Adapter);
         break;
     case EventKind::PortalTest:
-        output.kind = unsigned(Notification::Notice);
+        output.kind = unsigned(Notification::PortalTest);
         break;
     }
 

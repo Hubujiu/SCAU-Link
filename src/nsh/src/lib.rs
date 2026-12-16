@@ -70,6 +70,21 @@ enum BindingSave {
     Saved(Account),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PortalTest {
+    Idle,
+    Pending,
+    Passed,
+    Failed,
+}
+
+#[derive(Clone, PartialEq)]
+enum Campus {
+    Loading,
+    Ready { running: bool, actionable: bool },
+    Error(String),
+}
+
 #[derive(Clone)]
 struct Ui {
     home: Signal<Home>,
@@ -80,7 +95,8 @@ struct Ui {
     binding_save: Signal<BindingSave>,
     notice: Signal<String>,
     portal: Signal<String>,
-    campus: Signal<(String, String, u32)>,
+    campus: Signal<Option<(String, Campus)>>,
+    portal_test: Signal<PortalTest>,
     saving: Signal<bool>,
     prefs: Signal<u32>,
     update: Signal<String>,
@@ -237,9 +253,29 @@ impl Ui {
                 self.page.set(Page::Home);
                 self.show_window();
             }
-            Event::Campus(id, message, flags) => {
-                self.notice.set(String::new());
-                self.campus.set((id, message, flags));
+            Event::PortalTest(success) => {
+                if self.portal_test.get() == PortalTest::Pending {
+                    self.portal_test.set(if success {
+                        PortalTest::Passed
+                    } else {
+                        PortalTest::Failed
+                    });
+                }
+            }
+            Event::Campus(id, message, flags, actionable) => {
+                if self
+                    .campus
+                    .with(|v| matches!(v, Some((key, Campus::Loading)) if *key == id))
+                {
+                    let state = match flags {
+                        1 | 2 => Campus::Ready {
+                            running: flags == 1,
+                            actionable,
+                        },
+                        _ => Campus::Error(message),
+                    };
+                    self.campus.set(Some((id, state)));
+                }
             }
             Event::Update(message, phase) => {
                 if phase == 7 {
@@ -678,7 +714,8 @@ impl Component for Desktop {
             binding_save: signal(BindingSave::Idle),
             notice: signal(String::new()),
             portal: signal(String::new()),
-            campus: signal(Default::default()),
+            campus: signal(None),
+            portal_test: signal(PortalTest::Idle),
             saving: signal(false),
             prefs: signal(if props.initial_mini { 4 } else { 0 }),
             update: signal(String::new()),

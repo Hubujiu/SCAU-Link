@@ -234,7 +234,7 @@ HttpsResult school_tls_exchange(std::uintptr_t raw_socket, std::string_view meth
     std::string request;
     request.reserve(path.size() + body.size() + session_cookie.size() + 256);
     request = std::string(method) + " " + std::string(path) +
-        " HTTP/1.1\r\nHost: mavis.scau.edu.cn:8443\r\nUser-Agent: SCAU-Link/0.16.0\r\n"
+        " HTTP/1.1\r\nHost: mavis.scau.edu.cn:8443\r\nUser-Agent: SCAU-Link/0.16.1\r\n"
         "Accept: application/json, text/html\r\nAccept-Encoding: identity\r\nConnection: close\r\n";
     Wipe request_wipe{request};
     if (!session_cookie.empty()) { request += "Cookie: "; request += session_cookie; request += "\r\n"; }

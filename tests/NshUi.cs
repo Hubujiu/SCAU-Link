@@ -183,10 +183,12 @@ public static class NshUi
         password.SetValue("demo-only");
         if(portal){
             Invoke(WaitButton(p,window,"测试门户密码",Stopwatch.StartNew()));
-            ExpectText(p,window,"未通过");
+            Invoke(WaitButton(p,window,"失败",Stopwatch.StartNew()));
+            WaitButton(p,window,"失败",Stopwatch.StartNew());
             password.SetValue("demo-portal");
             Invoke(WaitButton(p,window,"测试门户密码",Stopwatch.StartNew()));
-            ExpectText(p,window,"测试通过");
+            Invoke(WaitButton(p,window,"测试成功",Stopwatch.StartNew()));
+            WaitButton(p,window,"测试成功",Stopwatch.StartNew());
         }
         Invoke(WaitButton(p,window,"保存",Stopwatch.StartNew()));
         WaitBindingClosed(p,window);
@@ -315,6 +317,14 @@ public static class NshUi
                     Invoke(WaitButton(process,window,"账号",Stopwatch.StartNew()));
                     ExpectText(process,window,"活跃中");
                     Thread.Sleep(450);
+                    AccountAction(process,window,"校园网","20260088");
+                    ExpectText(process,window,"运行中");
+                    Invoke(WaitButton(process,window,"暂停校园网",Stopwatch.StartNew()));
+                    ExpectText(process,window,"已停止");
+                    Invoke(WaitButton(process,window,"恢复校园网",Stopwatch.StartNew()));
+                    ExpectText(process,window,"运行中");
+                    Invoke(WaitButton(process,window,"关闭",Stopwatch.StartNew()));
+                    Thread.Sleep(350);
                     var first=AccountPoint(process,window,"20260088").Y;
                     var second=AccountPoint(process,window,"20260089").Y;
                     var third=AccountPoint(process,window,"20260090").Y;
@@ -364,6 +374,11 @@ public static class NshUi
                 WaitBindingClosed(process,window);
                 Invoke(WaitButton(process,window,"返回",Stopwatch.StartNew()));
                 ExpectText(process,window,"20260099");
+                AccountAction(process,window,"校园网");
+                ExpectText(process,window,"请在账号中填写统一门户密码");
+                Invoke(WaitButton(process,window,"重新查询",Stopwatch.StartNew()));
+                WaitButton(process,window,"重新查询",Stopwatch.StartNew());
+                Invoke(WaitButton(process,window,"关闭",Stopwatch.StartNew()));
                 AccountAction(process,window,"删除");
                 Invoke(WaitButton(process,window,"确认删除",Stopwatch.StartNew()));
                 ExpectText(process,window,"暂无");

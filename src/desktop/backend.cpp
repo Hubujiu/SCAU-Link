@@ -251,6 +251,9 @@ void Backend::package_work() {
             if (package_quit_) break;
             task = std::move(package_queue_.front()); package_queue_.pop_front();
         }
+        // Simulate school latency in the interactive package demo.
+        if (options_.demo && options_.demo_packages && task.kind != QueryKind::Package)
+            Sleep(450);
         if (task.kind == QueryKind::PortalTest) {
             portal_test_work(task);
             continue;
