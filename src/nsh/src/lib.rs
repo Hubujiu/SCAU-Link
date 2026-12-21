@@ -133,6 +133,9 @@ impl Ui {
                 win.show();
                 win.focus();
             }
+            if !self.demo {
+                backend::raise_main_window();
+            }
         } else {
             self.window_open.set(true);
         }
@@ -525,10 +528,6 @@ fn navigation(ui: &Ui, returning: Signal<bool>) -> impl IntoElement + use<> {
                     text(caption)
                         .text_size(px(15.))
                         .text_color(move || rgb(if current.get() == page { GREEN } else { INK }))
-                        .style_when(
-                            move || current.get() == page,
-                            |s| s.font_weight(FontWeight::SEMIBOLD),
-                        )
                         .hover(|s| s.text_color(rgb(GREEN))),
                 ),
         );
@@ -571,6 +570,17 @@ fn main_window_content(ui: Ui) -> impl IntoElement {
     let main_win = ui.main_win;
     main_win.set(Some(win.clone()));
     cleanup(move || main_win.set(None));
+
+    if !ui.demo {
+        let raised = std::cell::Cell::new(false);
+        let raise_win = win.clone();
+        effect(move || {
+            if !raised.get() && raise_win.state().is_some_and(|s| s.visible) {
+                raised.set(true);
+                backend::raise_main_window();
+            }
+        });
+    }
 
     // Resize natively when MiniMode changes while the window is open.
     let prefs = ui.prefs;
@@ -747,26 +757,28 @@ impl Component for Desktop {
         });
 
         // Native NSH system tray with color PNG icons, left-click show and native context menu.
+        // Memoize the tray state so unrelated Home updates (e.g. billing refresh) do not re-run
+        // the effect and wipe tray click/menu handlers via NSH's per-effect set_tray cleanup.
         if !props.demo {
-            let tray_ui = ui.clone();
-            let last_tray = std::cell::Cell::new((255u8, false));
-            effect(move || {
-                let status = tray_ui.home.with(|h| h.connection.status);
+            let tray_home = ui.home;
+            let tray_state = computed(move || {
+                let status = tray_home.with(|h| h.connection.status);
                 let icon_kind = match status {
                     Status::Online => 0u8,
                     Status::Connecting | Status::Recovering | Status::Waiting => 1u8,
                     _ => 2u8,
                 };
-                let active = status.session_active();
-                if last_tray.replace((icon_kind, active)) == (icon_kind, active) {
-                    return;
-                }
+                (icon_kind, status.session_active(), status == Status::Online)
+            });
+            let tray_ui = ui.clone();
+            effect(move || {
+                let (icon_kind, active, online) = tray_state.get();
                 let icon_uri = match icon_kind {
                     0 => TRAY_ONLINE,
                     1 => TRAY_CONNECTING,
                     _ => TRAY_OFFLINE,
                 };
-                let tip = if status == Status::Online {
+                let tip = if online {
                     "SCAU Link · 已连接"
                 } else {
                     "SCAU Link"

@@ -121,7 +121,6 @@ fn editor(ui: &Ui) -> impl IntoElement + use<> {
                         .child(
                             text(kind.title())
                                 .text_size(px(16.))
-                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(INK)),
                         )
                         .child(label(
@@ -464,8 +463,7 @@ fn binding_form(
                             text(kind.title())
                                 .flex_1()
                                 .text_size(px(18.))
-                                .text_color(rgb(INK))
-                                .font_weight(FontWeight::SEMIBOLD),
+                                .text_color(rgb(INK)),
                         )
                         .child(
                             view()
@@ -620,7 +618,6 @@ fn account_content(rows: &Ui, item: ReadSignal<Account>) -> impl IntoElement + u
                                     }
                                 })
                             })
-                            .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(15.))
                             .text_color(rgb(INK)),
                         )
@@ -899,7 +896,6 @@ fn delete_dialog(ui: &Ui, account: Account, open: Signal<bool>) -> impl IntoElem
                 .child(
                     text("删除账号？")
                         .text_color(rgb(INK))
-                        .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(19.)),
                 ),
         )
@@ -1078,7 +1074,6 @@ fn campus_dialog(ui: &Ui, id: String) -> impl IntoElement + use<> {
                     .child(
                         text(move || if running() { "运行中" } else { "已停止" })
                             .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(tint),
                     )
                     .child(when(
@@ -1366,7 +1361,6 @@ fn account_metric(
         .child(
             text(value)
                 .text_size(px(14.))
-                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(INK)),
         )
 }
@@ -1640,7 +1634,6 @@ pub(super) fn settings_page(ui: &Ui) -> impl IntoElement + use<> {
             .child(
                 text("启动方式")
                     .text_size(px(17.))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(INK))
                     .pt_3(),
             )

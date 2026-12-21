@@ -538,6 +538,43 @@ extern "C" bool scau_nsh_command(Host *h, Command cmd, unsigned flags, const cha
     }
 }
 
+extern "C" bool scau_nsh_raise_window() noexcept {
+    struct Target {
+        DWORD pid;
+        HWND hwnd{};
+    } target{GetCurrentProcessId()};
+    EnumWindows(
+        [](HWND hwnd, LPARAM param) noexcept -> BOOL {
+            auto &state = *reinterpret_cast<Target *>(param);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid != state.pid || !IsWindowVisible(hwnd)) return TRUE;
+            wchar_t cls[32]{};
+            if (GetClassNameW(hwnd, cls, 32) <= 0 || std::wstring_view(cls) != L"NshWindow") return TRUE;
+            wchar_t title[64]{};
+            if (GetWindowTextW(hwnd, title, 64) <= 0 || std::wstring_view(title) != L"SCAU Link") return TRUE;
+            state.hwnd = hwnd;
+            return FALSE;
+        },
+        reinterpret_cast<LPARAM>(&target));
+    const HWND hwnd = target.hwnd;
+    if (!hwnd) return false;
+    if (IsIconic(hwnd)) ShowWindowAsync(hwnd, SW_RESTORE);
+    SetForegroundWindow(hwnd);
+    if (GetForegroundWindow() != hwnd) {
+        const HWND foreground = GetForegroundWindow();
+        const DWORD fg_tid = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+        const DWORD ui_tid = GetWindowThreadProcessId(hwnd, nullptr);
+        const bool attached = fg_tid && ui_tid && fg_tid != ui_tid && AttachThreadInput(fg_tid, ui_tid, TRUE) != 0;
+        constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS;
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        SetForegroundWindow(hwnd);
+        if (attached) AttachThreadInput(fg_tid, ui_tid, FALSE);
+    }
+    return true;
+}
+
 extern "C" int scau_nsh_run(bool demo, bool silent, bool mini);
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {

@@ -1,6 +1,6 @@
 # SCAU Link
 
-华南农业大学校园网 Windows 原生客户端（`0.16.1`）。桌面界面基于 Rust 与 [NSH 0.9.0](https://github.com/longbridge/nsh/releases/tag/v0.9.0) 原生窗口、托盘、单实例、弹簧动画与虚拟化列表构建；C++20 后端无 WinRT 依赖，负责校园网认证、凭据管理、账务查询与 Ed25519 签名更新。
+华南农业大学校园网 Windows 原生客户端（`0.16.2`）。桌面界面基于 Rust 与 [NSH 0.9.0](https://github.com/longbridge/nsh/releases/tag/v0.9.0) 原生窗口、托盘、单实例、弹簧动画与虚拟化列表构建；C++20 后端无 WinRT 依赖，负责校园网认证、凭据管理、账务查询与 Ed25519 签名更新。
 
 [GitHub Releases](https://github.com/Hubujiu/SCAU-Link/releases) · [便携包说明](docs/desktop-package-README.txt) · [安装说明](docs/installer-README.txt)
 
@@ -32,7 +32,7 @@
 
 账号和两套密码分别保存在当前 Windows 用户的凭据管理器。`%LOCALAPPDATA%\ScauLink` 保存设置、账号随机标识及脱敏日志。密码不进入命令行、普通配置或日志。向学校自助服务发送凭据前校验学校证书 SHA-256 指纹，GitHub 更新使用标准证书验证。仓库、安装包和源码包均不包含私人抓包、配置、Cookie 或发布私钥。
 
-当前 `0.16.1` Release 本机 CTest **34/34** 全部通过（涵盖协议、有线/无线认证、Portal、TLS 指纹、账务解析、双密码凭据、日志增量缓存、签名更新以及 NSH 界面 UI Automation 交互检查），隔离安装/升级/卸载测试 **29/29** 通过。校园网实网认证与自助服务操作待实网复测。
+当前 `0.16.2` Release 本机 CTest **34/34** 全部通过（涵盖协议、有线/无线认证、Portal、TLS 指纹、账务解析、双密码凭据、日志增量缓存、签名更新以及 NSH 界面 UI Automation 交互检查），隔离安装/升级/卸载测试 **29/29** 通过。校园网实网认证与自助服务操作待实网复测。
 
 ## 构建
 

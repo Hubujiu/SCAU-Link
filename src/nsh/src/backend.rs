@@ -233,6 +233,11 @@ unsafe extern "C" {
         a: *const u16,
         b: *const u16,
     ) -> bool;
+    fn scau_nsh_raise_window() -> bool;
+}
+
+pub fn raise_main_window() -> bool {
+    unsafe { scau_nsh_raise_window() }
 }
 
 unsafe extern "C" fn receive(context: *mut c_void, event: *const NativeEvent) {
